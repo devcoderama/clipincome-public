@@ -172,6 +172,8 @@ private val CategoryColors = listOf(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Report crash otomatis ke /api/crash (antre offline bila perlu).
+        CrashReporter.install(applicationContext)
         // Tema fullscreen edge-to-edge: latar/wallpaper memenuhi layar,
         // konten memakai inset aman dari Scaffold.
         enableEdgeToEdge()
@@ -421,6 +423,35 @@ fun ClipIncomeApp() {
         var apiStarted = false
         var analyticResult: ScrapeResult? = null
         var lastDebug = "belum ada hasil scrape"
+        var apiError: String? = null
+        var finished = false
+        // Watchdog keras: apa pun yang macet (callback JS tidak pernah
+        // balik, WebView tidak load, API menggantung), overlay WAJIB
+        // tertutup maks 80 detik dengan error jelas + bisa coba lagi.
+        val watchdog = Runnable {
+            if (!finished && name in syncing) {
+                finished = true
+                finishSync(name,
+                    "Sinkron $name gagal: timeout. " +
+                        (apiError?.let { "API: $it. " } ?: "") +
+                        "Scrape: $lastDebug. Tekan Sinkron buat coba lagi.", false)
+            }
+        }
+        handler.postDelayed(watchdog, 80_000)
+        fun finishOnce(msg: String, ok: Boolean) {
+            if (finished) return
+            finished = true
+            handler.removeCallbacks(watchdog)
+            if (!ok) {
+                // Log error sinkron buat dibaca FufUkAfa di pub_crash.
+                CrashReporter.report(
+                    context, "sync_error", name,
+                    apiError?.substringBefore(":") ?: "sync", msg,
+                    apiError,
+                )
+            }
+            finishSync(name, msg, ok)
+        }
         fun ingestAndFinish(result: ScrapeResult) {
             Thread {
                 val msg = runCatching {
@@ -429,68 +460,104 @@ fun ClipIncomeApp() {
                     "Sinkron $name berhasil: ${result.videoCount} video" +
                         (result.payoutText?.let { " • $it" } ?: "")
                 }.getOrElse { "Sinkron $name gagal: ${it.message}" }
-                handler.post { finishSync(name, msg, !msg.contains("gagal")) }
+                handler.post { finishOnce(msg, !msg.contains("gagal")) }
             }.start()
         }
         fun poll() {
             val wv = webViews[name]
-            if (wv == null || name !in syncing) return
+            if (name !in syncing || finished) return
+            if (wv == null) {
+                finishOnce("Sinkron $name gagal: WebView tidak siap. " +
+                    "Tekan Sinkron buat coba lagi.", false)
+                return
+            }
             // Jalur utama konten.com: API langsung pakai token sesi
             // WebView (cepat, tanpa baca halaman). Gagal/401 -> fallback
             // scraping halaman di bawah.
             if (apiPhase) {
-                if (!apiStarted) {
-                    apiStarted = true
-                    wv.evaluateJavascript(if (name == "Ternak Klip") TERNAK_API_JS else KONTEN_API_JS, null)
-                    handler.postDelayed({ poll() }, 2_000)
-                    return
-                }
-                wv.evaluateJavascript("window.__clipApiResult") { raw ->
-                    val apiResult = if (raw != null && raw != "null") {
-                        runCatching { buildApiPayload(name, raw) }.getOrNull()
-                    } else null
-                    when {
-                        apiResult != null && apiResult.videoCount > 0 &&
-                            name != "konten.com" -> ingestAndFinish(apiResult)
-                        apiResult != null && apiResult.videoCount > 0 -> {
-                            // Video dari API; payout tetap dari halaman
-                            // earnings (fase berikutnya).
-                            payoutPhase = true
-                            analyticResult = apiResult
-                            deadline = System.currentTimeMillis() + 15_000
-                            syncStatus = "Menyinkronkan $name… mengambil payout…"
-                            wv.loadUrl("https://konten.com/clipper-earnings")
-                            handler.postDelayed({ poll() }, 3_000)
-                        }
-                        raw != null && raw != "null" -> {
-                            // API menjawab tapi gagal/kosong: fallback scrape.
-                            apiPhase = false
-                            lastDebug = "API gagal, fallback scraping halaman"
-                            wv.loadUrl(url)
-                            handler.postDelayed({ poll() }, 4_000)
-                        }
-                        System.currentTimeMillis() > deadline -> {
-                            apiPhase = false
-                            deadline = System.currentTimeMillis() + 45_000
-                            wv.loadUrl(url)
-                            handler.postDelayed({ poll() }, 4_000)
-                        }
-                        else -> handler.postDelayed({ poll() }, 2_000)
+                if (apiStarted) return
+                apiStarted = true
+                // Tahap token maks 10 dtk: hunt token di storage/cookie
+                // sesi WebView; callback tidak balik = lanjut fallback.
+                var tokenDone = false
+                handler.postDelayed({
+                    if (!tokenDone && !finished) {
+                        tokenDone = true
+                        apiError = "tahap token: timeout 10 detik mengambil token sesi"
+                        apiPhase = false
+                        deadline = System.currentTimeMillis() + 45_000
+                        wv.loadUrl(url)
+                        handler.postDelayed({ poll() }, 4_000)
                     }
+                }, 10_000)
+                wv.evaluateJavascript(TOKEN_HUNT_JS) { raw ->
+                    if (tokenDone || finished) return@evaluateJavascript
+                    tokenDone = true
+                    val hunt = runCatching {
+                        org.json.JSONObject(
+                            org.json.JSONArray("[$raw]").getString(0))
+                    }.getOrNull()
+                    val token = hunt?.optString("token")?.ifBlank { null }
+                    val huntDebug = hunt?.optJSONObject("debug")?.toString() ?: "tanpa debug"
+                    val cookieHeader = android.webkit.CookieManager.getInstance()
+                        .getCookie(url)
+                    // Tahap API maks ~20 dtk native (tanpa CORS WebView).
+                    Thread {
+                        val fetched = fetchPlatformApi(name, token, cookieHeader)
+                        handler.post {
+                            if (finished) return@post
+                            val apiResult = fetched.result
+                            when {
+                                apiResult != null && apiResult.videoCount > 0 &&
+                                    name != "konten.com" -> ingestAndFinish(apiResult)
+                                apiResult != null && apiResult.videoCount > 0 -> {
+                                    payoutPhase = true
+                                    analyticResult = apiResult
+                                    deadline = System.currentTimeMillis() + 15_000
+                                    syncStatus = "Menyinkronkan $name\u2026 mengambil payout\u2026"
+                                    wv.loadUrl("https://konten.com/clipper-earnings")
+                                    handler.postDelayed({ poll() }, 3_000)
+                                }
+                                else -> {
+                                    apiError = (fetched.errorText ?: "API gagal") +
+                                        " (token: $huntDebug)"
+                                    apiPhase = false
+                                    deadline = System.currentTimeMillis() + 45_000
+                                    wv.loadUrl(url)
+                                    handler.postDelayed({ poll() }, 4_000)
+                                }
+                            }
+                        }
+                    }.start()
                 }
                 return
             }
             // Scroll bertahap memicu lazy-load kartu di bawah fold.
             wv.evaluateJavascript(
                 "window.scrollBy(0, Math.floor(window.innerHeight*0.8));'ok'", null)
+            var scrapeCallbackDone = false
+            handler.postDelayed({
+                if (!scrapeCallbackDone && !finished) {
+                    if (System.currentTimeMillis() > deadline) {
+                        val base = analyticResult
+                        if (payoutPhase && base != null) ingestAndFinish(base)
+                        else finishOnce(
+                            "Sinkron $name gagal: timeout membaca halaman. " +
+                                (apiError?.let { "API: $it. " } ?: "") +
+                                "Scrape: $lastDebug. Tekan Sinkron buat coba lagi.", false)
+                    } else poll()
+                }
+            }, 3_500)
             wv.evaluateJavascript("($SCRAPE_JS)('$name')") { raw ->
+                if (scrapeCallbackDone || finished) return@evaluateJavascript
+                scrapeCallbackDone = true
                 val result = runCatching { buildIngestPayload(name, raw ?: "null") }.getOrNull()
                 if (result != null) lastDebug = result.debugText
                 when {
                     result != null && result.loginWall && !payoutPhase -> {
                         prefs.edit().putBoolean("connected_$name", false).apply()
                         connectedTick++
-                        finishSync(name,
+                        finishOnce(
                             "Sesi $name kedaluwarsa. Login lagi di Akun Campaign.", false)
                     }
                     payoutPhase && result != null && result.payoutText != null -> {
@@ -526,10 +593,12 @@ fun ClipIncomeApp() {
                             // sinkron video yang sudah terbaca.
                             ingestAndFinish(base)
                         } else {
-                            finishSync(name,
-                                "Sinkron $name gagal: halaman analitik tidak " +
-                                    "terbaca (0 video). $lastDebug. " +
-                                    "Coba Buka $name sekali, lalu Sinkron lagi.", false)
+                            finishOnce(
+                                "Sinkron $name gagal: " +
+                                    (apiError?.let { "API: $it. " } ?: "") +
+                                    "Halaman analitik tidak terbaca (0 video). " +
+                                    "$lastDebug. Tekan Sinkron buat coba lagi, " +
+                                    "atau Hapus sesi lalu login ulang.", false)
                         }
                     }
                     else -> handler.postDelayed({ poll() }, 2_000)
@@ -539,7 +608,7 @@ fun ClipIncomeApp() {
         handler.postDelayed({
             val wv = webViews[name]
             if (wv == null) {
-                finishSync(name, "Sinkron $name gagal: WebView tidak siap.", false)
+                finishOnce("Sinkron $name gagal: WebView tidak siap.", false)
             } else {
                 wv.onResume()
                 wv.loadUrl(url)
@@ -817,7 +886,7 @@ fun ClipIncomeApp() {
                 Text("Menyinkronkan $name…", fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Membaca halaman analitik dari sesi tersimpan. " +
+                    "Mengambil data dari sesi tersimpan (maks 80 detik). " +
                         "Jangan tutup aplikasi.",
                     color = Muted, fontSize = 13.sp,
                 )
@@ -2354,6 +2423,51 @@ private fun AkunScreen(
     // Sudah tersambung + klik Buka: WebView tetap terbuka sampai ditutup user.
     var autoCloseOnLogin by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
+    var localTick by remember { mutableIntStateOf(0) }
+
+    // Hapus sesi platform ini saja: cookie domain platform + storage
+    // origin platform. Cookie accounts.google.com TIDAK disentuh, jadi
+    // login Google sekali tetap bisa dipakai konten.com + Ternak Klip
+    // (satu cookie jar WebView aplikasi yang sama).
+    fun clearSession(name: String, url: String) {
+        val cm = android.webkit.CookieManager.getInstance()
+        val domains = if (name == "konten.com")
+            listOf("konten.com", ".konten.com", "gateway.konten.com", "auth.konten.com")
+        else listOf("app.ternakklip.com", "ternakklip.com", ".ternakklip.com")
+        val origins = if (name == "konten.com")
+            listOf("https://konten.com", "https://gateway.konten.com")
+        else listOf("https://app.ternakklip.com")
+        origins.forEach { origin ->
+            val cookieHeader = cm.getCookie(origin)
+            cookieHeader?.split(";")?.forEach { part ->
+                val cname = part.substringBefore("=").trim()
+                if (cname.isNotEmpty()) {
+                    domains.forEach { d ->
+                        cm.setCookie(origin,
+                            "$cname=; Domain=$d; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+                    }
+                    cm.setCookie(origin,
+                        "$cname=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+                }
+            }
+            android.webkit.WebStorage.getInstance().deleteOrigin(origin)
+        }
+        // Bersihkan localStorage/sessionStorage origin platform di WebView.
+        webViews[name]?.let { wv ->
+            wv.loadUrl(url)
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                wv.evaluateJavascript(
+                    "try{localStorage.clear()}catch(e){};" +
+                        "try{sessionStorage.clear()}catch(e){};'ok'", null)
+                wv.stopLoading()
+            }, 2_500)
+        }
+        cm.flush()
+        prefs.edit().putBoolean("connected_$name", false).apply()
+        localTick++
+        status = "Sesi $name dihapus. Login lagi pakai Google yang sama " +
+            "(sesi Google tidak ikut terhapus)."
+    }
 
     fun markConnected(name: String) {
         prefs.edit().putBoolean("connected_$name", true).apply()
@@ -2373,13 +2487,15 @@ private fun AkunScreen(
                 "layar penuh seperti tab baru; sesudah login berhasil kamu " +
                 "otomatis kembali ke sini dan data langsung sinkron sendiri. " +
                 "Sesi tersimpan di HP ini (bertahan sesudah aplikasi update), " +
-                "tidak dikirim ke server. Tombol Sinkron membaca halaman " +
-                "analitik dari sesi itu lalu mengirim ringkasannya ke server.",
+                "tidak dikirim ke server. Sinkron langsung ke API platform " +
+                "pakai token sesi itu. Sesi Google dipakai bersama " +
+                "konten.com + Ternak Klip. Hapus sesi hanya menghapus " +
+                "sesi platform itu, bukan sesi Google.",
             color = Muted, fontSize = 13.sp,
         )
         Spacer(Modifier.height(12.dp))
         Platforms.forEach { (name, url, desc) ->
-            val connected = remember(connectedTick) { prefs.getBoolean("connected_$name", false) }
+            val connected = remember(connectedTick, localTick) { prefs.getBoolean("connected_$name", false) }
             WhiteCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(name, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
@@ -2406,6 +2522,12 @@ private fun AkunScreen(
                         onClick = { onSync(name) },
                     ) {
                         Text(if (name in syncing) "Menyinkronkan\u2026" else "Sinkron")
+                    }
+                    TextButton(
+                        enabled = name !in syncing,
+                        onClick = { clearSession(name, url) },
+                    ) {
+                        Text("Hapus sesi", color = Color(0xFFF04438))
                     }
                 }
             }

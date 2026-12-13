@@ -124,9 +124,27 @@ const val SCRAPE_JS = """
     var leaves=qualifying.filter(function(el){
       return !qualifying.some(function(other){return other!==el&&el.contains(other);});
     });
+    // Kartu berstatus tanpa tautan/id (DOM nyata konten.com: 61 elemen
+    // berstatus, 0 tautan): tetap parse, video_id sintetis stabil dari
+    // campaign|channel|views-awal-terurut. Ordinal membedakan dua video
+    // campaign+channel sama; views TIDAK masuk hash supaya id awet.
+    var synthCount={};
     leaves.forEach(function(el){
       var vid=idFromElement(el);
-      if(!vid||seen[vid])return;
+      if(vid&&seen[vid])return;
+      if(!vid){
+        var t=txt(el);
+        var ch=(t.match(/@[\w.\-]+/)||[''])[0];
+        var first=t.split('\n').map(function(x){return x.trim();}).filter(Boolean)[0]||'';
+        var key=first+'|'+ch;
+        synthCount[key]=(synthCount[key]||0)+1;
+        var h=5381,src=key+'#'+synthCount[key];
+        for(var i=0;i<src.length;i++)h=((h<<5)+h+src.charCodeAt(i))|0;
+        vid='syn_'+(h>>>0).toString(36);
+        if(seen[vid])return;
+        parseCard(el,vid,'https://konten.com/clipper-analytic#'+vid);
+        return;
+      }
       parseCard(el,vid,hrefFromElement(el,vid));
     });
   }
@@ -257,7 +275,10 @@ fun buildApiPayload(platform: String, rawJsResult: String): ScrapeResult? {
         org.json.JSONArray("[$rawJsResult]").getString(0)
     )
     if (!outer.optBoolean("ok", false)) return null
-    val body = outer.optString("body")
+    return buildApiPayloadFromBody(platform, outer.optString("body"))
+}
+
+fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
     if (body.isBlank()) return null
     val root = org.json.JSONTokener(body).nextValue()
     val items: org.json.JSONArray = when (root) {
@@ -413,3 +434,170 @@ const val TERNAK_API_JS = """
   return 'started';
 })()
 """
+
+
+// ---- Ambil token sesi dari WebView, API dipanggil NATIVE dari Kotlin ----
+// Fetch dari dalam WebView konten.com -> gateway.konten.com itu
+// cross-origin: bisa mati kena CORS preflight (diagnosis v0.1.5 di HP
+// Rams: API gagal, fallback scrape 0 tautan). Native HttpURLConnection
+// tidak kena CORS. Token hanya berpindah WebView -> Kotlin di HP yang
+// sama, lalu ke gateway platform; tidak pernah ke server ClipIncome.
+// Hunt: SEMUA kunci localStorage+sessionStorage (bukan cuma 'auth'),
+// JSON bersarang, cookie sb-* (termasuk chunk .0/.1 base64-), JWT
+// divalidasi payload-nya (aud/role authenticated, exp belum lewat).
+const val TOKEN_HUNT_JS = """
+(function(){
+  var debug={ls_keys:0,ss_keys:0,cookie_names:[],candidates:0,source:null};
+  function b64u(s){s=s.replace(/-/g,'+').replace(/_/g,'/');
+    while(s.length%4)s+='=';try{return atob(s);}catch(e){return '';}}
+  function jwtOk(t){
+    var parts=String(t).split('.'); if(parts.length!==3)return false;
+    try{
+      var o=JSON.parse(b64u(parts[1]));
+      if(o.exp && o.exp*1000<Date.now())return false;
+      if(o.role==='anon'||o.aud==='anon')return false;
+      return true;
+    }catch(e){return false;}
+  }
+  var found=[];
+  function consider(t,src,prio){
+    if(typeof t!=='string')return;
+    var ms=t.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g)||[];
+    ms.forEach(function(m){ if(jwtOk(m))found.push({t:m,src:src,prio:prio}); });
+  }
+  function scanVal(v,src,prio){
+    if(!v)return;
+    consider(v,src,prio);
+    try{
+      var o=JSON.parse(v);
+      (function walk(x,d){
+        if(!x||d>4)return;
+        if(typeof x==='string'){consider(x,src,prio);return;}
+        if(typeof x==='object')for(var k in x){
+          walk(x[k],d+1);
+        }
+      })(o,0);
+      var at=o.access_token||(o.currentSession&&o.currentSession.access_token)
+        ||(o.session&&o.session.access_token);
+      if(at&&jwtOk(at))found.push({t:at,src:src+':access_token',prio:prio-2});
+    }catch(e){}
+  }
+  try{
+    debug.ls_keys=localStorage.length;
+    for(var i=0;i<localStorage.length;i++){
+      var k=localStorage.key(i);
+      scanVal(localStorage.getItem(k),'localStorage:'+k,/auth|sb-|token/i.test(k)?1:3);
+    }
+  }catch(e){debug.ls_error=String(e);}
+  try{
+    debug.ss_keys=sessionStorage.length;
+    for(var j=0;j<sessionStorage.length;j++){
+      var k2=sessionStorage.key(j);
+      scanVal(sessionStorage.getItem(k2),'sessionStorage:'+k2,2);
+    }
+  }catch(e){}
+  try{
+    var cookies={};
+    document.cookie.split(';').forEach(function(c){
+      var idx=c.indexOf('='); if(idx<0)return;
+      var name=c.slice(0,idx).trim();
+      cookies[name]=decodeURIComponent(c.slice(idx+1));
+      debug.cookie_names.push(name);
+    });
+    Object.keys(cookies).forEach(function(name){
+      var v=cookies[name];
+      if(v.indexOf('base64-')===0){
+        try{v=atob(v.slice(7).replace(/-/g,'+').replace(/_/g,'/'));}catch(e){}
+      }
+      scanVal(v,'cookie:'+name,/sb-|auth|token/i.test(name)?1:3);
+    });
+    // Cookie Supabase ter-chunk: sb-<ref>-auth-token.0 + .1
+    var chunks={};
+    Object.keys(cookies).forEach(function(name){
+      var m=name.match(/^(sb-.+-auth-token)\.(\d+)$/);
+      if(m){chunks[m[1]]=chunks[m[1]]||[];chunks[m[1]][+m[2]]=cookies[name];}
+    });
+    Object.keys(chunks).forEach(function(base){
+      var joined=chunks[base].join('');
+      if(joined.indexOf('base64-')===0){
+        try{joined=atob(joined.slice(7).replace(/-/g,'+').replace(/_/g,'/'));}catch(e){}
+      }
+      scanVal(joined,'cookie-chunk:'+base,0);
+    });
+  }catch(e){debug.cookie_error=String(e);}
+  debug.candidates=found.length;
+  found.sort(function(a,b){return a.prio-b.prio;});
+  var best=found[0]||null;
+  if(best)debug.source=best.src;
+  return JSON.stringify({token:best?best.t:null,debug:debug,
+    href:location.href});
+})()
+"""
+
+data class ApiFetchResult(val result: ScrapeResult?, val errorText: String?)
+
+/** Panggil API platform native (tanpa CORS) memakai token sesi WebView. */
+fun fetchPlatformApi(platform: String, token: String?, cookieHeader: String?): ApiFetchResult {
+    fun get(url: String, headers: Map<String, String>): Pair<Int, String> {
+        val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        conn.connectTimeout = 10_000
+        conn.readTimeout = 20_000
+        conn.instanceFollowRedirects = false
+        headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.bufferedReader()?.readText()?.take(400_000) ?: ""
+        conn.disconnect()
+        return code to body
+    }
+    return try {
+        if (platform == "konten.com") {
+            if (token.isNullOrBlank()) {
+                return ApiFetchResult(null, "tahap token: access_token tidak ditemukan di storage/cookie sesi")
+            }
+            val (code, body) = get(
+                "https://gateway.konten.com/api/tracked-videos?scope=self",
+                mapOf(
+                    "authorization" to "Bearer $token",
+                    "accept" to "application/json",
+                    "Referer" to "https://konten.com/",
+                ),
+            )
+            if (code !in 200..299) {
+                ApiFetchResult(null, "tahap API konten.com: HTTP $code ${body.take(120)}")
+            } else {
+                val r = buildApiPayloadFromBody(platform, body)
+                if (r == null) ApiFetchResult(null, "tahap parse API konten.com: 0 video dari respons ${body.length} karakter")
+                else ApiFetchResult(r, null)
+            }
+        } else {
+            val headers = mutableMapOf(
+                "accept" to "application/json",
+                "x-app-platform" to "web",
+                "referer" to "https://app.ternakklip.com/history-video",
+            )
+            if (!token.isNullOrBlank()) headers["authorization"] = "Bearer $token"
+            if (!cookieHeader.isNullOrBlank()) headers["Cookie"] = cookieHeader
+            val all = org.json.JSONArray()
+            var page = 1
+            var totalPages = 1
+            while (page <= totalPages && page <= 20) {
+                val (code, body) = get(
+                    "https://app.ternakklip.com/api/v1/me/videos?page=$page&limit=15", headers)
+                if (code !in 200..299) {
+                    return ApiFetchResult(null, "tahap API Ternak Klip: HTTP $code ${body.take(120)}")
+                }
+                val root = org.json.JSONObject(body)
+                val data = root.optJSONArray("data") ?: org.json.JSONArray()
+                for (i in 0 until data.length()) all.put(data.get(i))
+                totalPages = root.optJSONObject("meta")?.optInt("total_pages", 1) ?: 1
+                page++
+            }
+            val r = buildApiPayloadFromBody(platform, all.toString())
+            if (r == null) ApiFetchResult(null, "tahap parse API Ternak Klip: 0 video")
+            else ApiFetchResult(r, null)
+        }
+    } catch (e: Exception) {
+        ApiFetchResult(null, "tahap API $platform: ${e.javaClass.simpleName} ${e.message}")
+    }
+}

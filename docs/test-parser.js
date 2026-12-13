@@ -91,6 +91,23 @@ const ternakHtml = `<html><body><div>Saldo Rp0</div>
   check('varianB total payout=732919', btotal === 732919, 'dapat ' + btotal);
   check('varianB debug ada', !!(b.debug && b.debug.text_length > 0), JSON.stringify(b.debug));
 
+  // Varian C: DOM nyata HP Rams v0.1.5 — kartu berstatus TANPA tautan
+  // video dan TANPA id di atribut/thumbnail (61 elemen berstatus,
+  // 0 tautan). Parser harus tetap menghasilkan 15 report id sintetis.
+  const variantC = `<html><body><div>${cards.map(c => `
+  <div><div><span>${c[1]}</span><span>${c[4]}</span></div>
+  <div>${c[2]}</div><div>${c[3]} views</div>
+  ${c[5] ? `<div>Estimasi payout ${c[5]}</div>` : '<div>Estimasi payout Rp-</div>'}
+  <div>Min views 500</div></div>`).join('')}</div></body></html>`;
+  await page.setContent(variantC);
+  const cOut = JSON.parse(await page.evaluate(`(${js})('konten.com')`));
+  check('varianC kartu=15', cOut.reports.length === 15, 'dapat ' + cOut.reports.length);
+  check('varianC id sintetis unik',
+    new Set(cOut.reports.map(r => r.video_id)).size === 15 &&
+    cOut.reports.every(r => r.video_id.startsWith('syn_')));
+  check('varianC approved=10',
+    cOut.reports.filter(r => r.status === 'Approved').length === 10);
+
   await page.setContent(whopHtml);
   const w = JSON.parse(await page.evaluate(`(${js})('Whop')`));
   check('whop kartu=1 views=1500', w.reports.length === 1 && w.reports[0].views === 1500,

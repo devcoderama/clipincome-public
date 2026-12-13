@@ -309,3 +309,99 @@ fun campaignEmoji(campaign: String): String = when {
     else -> "🎬"
 
 }
+
+
+/**
+ * Report crash/error otomatis ke POST /api/crash (Vercel) dengan token
+ * user. Aplikasi TIDAK menulis langsung ke database dan tidak membawa
+ * kredensial database. Antre offline di SharedPreferences, dikirim saat
+ * aplikasi dibuka lagi. Token platform/cookie tidak pernah dikirim:
+ * teks disanitasi dari pola JWT + header auth sebelum antre.
+ */
+object CrashReporter {
+    private fun sanitize(text: String): String = text
+        .replace(Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+"), "[jwt]")
+        .replace(Regex("(?i)(access_token|refresh_token|cookie|authorization)\\s*[:=]\\s*[^\\s;,]+"),
+            "$1=[redacted]")
+        .take(8000)
+
+    fun report(
+        context: android.content.Context, kind: String, platform: String?,
+        stage: String?, message: String, stack: String? = null,
+    ) {
+        runCatching {
+            val prefs = context.getSharedPreferences(
+                "clipincome", android.content.Context.MODE_PRIVATE)
+            val queue = org.json.JSONArray(prefs.getString("crash_queue", "[]"))
+            val item = org.json.JSONObject()
+                .put("kind", kind)
+                .put("platform", platform ?: org.json.JSONObject.NULL)
+                .put("stage", stage ?: org.json.JSONObject.NULL)
+                .put("message", sanitize(message).take(2000))
+                .put("stack", sanitize(stack ?: ""))
+                .put("app_version", BuildConfig.VERSION_NAME)
+                .put("device", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} " +
+                    "Android ${android.os.Build.VERSION.RELEASE}")
+            queue.put(item)
+            // Antre maks 20 report terakhir.
+            val trimmed = org.json.JSONArray()
+            for (i in maxOf(0, queue.length() - 20) until queue.length()) {
+                trimmed.put(queue.get(i))
+            }
+            prefs.edit().putString("crash_queue", trimmed.toString()).apply()
+            flush(context)
+        }
+    }
+
+    /** Kirim antrean report; gagal = tetap antre buat pembukaan berikutnya. */
+    fun flush(context: android.content.Context) {
+        Thread {
+            runCatching {
+                val prefs = context.getSharedPreferences(
+                    "clipincome", android.content.Context.MODE_PRIVATE)
+                val token = prefs.getString("api_token", "") ?: ""
+                if (token.isBlank()) return@runCatching
+                val queue = org.json.JSONArray(prefs.getString("crash_queue", "[]"))
+                if (queue.length() == 0) return@runCatching
+                val remaining = org.json.JSONArray()
+                for (i in 0 until queue.length()) {
+                    val item = queue.getJSONObject(i)
+                    val ok = runCatching {
+                        val conn = URL(BuildConfig.API_URL.trimEnd('/') + "/api/crash")
+                            .openConnection() as HttpURLConnection
+                        conn.requestMethod = "POST"
+                        conn.connectTimeout = 10_000; conn.readTimeout = 15_000
+                        conn.doOutput = true
+                        conn.setRequestProperty("Authorization", "Bearer $token")
+                        conn.setRequestProperty("Content-Type", "application/json")
+                        conn.outputStream.use { it.write(item.toString().toByteArray()) }
+                        val code = conn.responseCode
+                        val body = (if (code in 200..299) conn.inputStream
+                            else conn.errorStream)?.bufferedReader()?.readText().orEmpty()
+                        conn.disconnect()
+                        code in 200..299 &&
+                            org.json.JSONObject(body).optBoolean("ok", false)
+                    }.getOrDefault(false)
+                    if (!ok) remaining.put(item)
+                }
+                prefs.edit().putString("crash_queue", remaining.toString()).apply()
+            }
+        }.start()
+    }
+
+    /** Pasang uncaught exception handler: simpan report, lalu crash normal. */
+    fun install(context: android.content.Context) {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            runCatching {
+                report(
+                    context, "crash", null, thread.name,
+                    "${error.javaClass.name}: ${error.message}",
+                    android.util.Log.getStackTraceString(error),
+                )
+            }
+            previous?.uncaughtException(thread, error)
+        }
+        flush(context)
+    }
+}

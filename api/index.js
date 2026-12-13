@@ -134,6 +134,32 @@ module.exports = async (req, res) => {
       if (r.status >= 400) return send(res, 200, { ok: false, database_belum_siap: true, error: DB_BELUM_SIAP, video: row });
       return send(res, 200, { ok: true, video: row });
     }
+    if (route === 'crash' && req.method === 'POST') {
+      // Report crash/error dari aplikasi. Aplikasi hanya tahu token user
+      // + endpoint ini; kredensial database hanya di env Vercel.
+      const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+      const clean = (v, n) => String(v || '')
+        .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[jwt]')
+        .replace(/(access_token|refresh_token|cookie|authorization)\s*[:=]\s*[^\s;,]+/gi, '$1=[redacted]')
+        .slice(0, n);
+      const row = {
+        user_id: user,
+        kind: clean(body.kind, 40) || 'crash',
+        platform: clean(body.platform, 60) || null,
+        stage: clean(body.stage, 120) || null,
+        message: clean(body.message, 2000),
+        stack: clean(body.stack, 8000),
+        app_version: clean(body.app_version, 40),
+        device: clean(body.device, 200),
+      };
+      if (!dbReady()) return send(res, 200, { ok: false, database_belum_siap: true, error: DB_BELUM_SIAP });
+      const r = await sb('/rest/v1/pub_crash', { method: 'POST', body: JSON.stringify([row]) });
+      if (r.status >= 400) return send(res, 200, {
+        ok: false, error: 'tabel pub_crash belum ada / insert gagal',
+        detail: String(r.text || '').slice(0, 200),
+      });
+      return send(res, 200, { ok: true });
+    }
     return send(res, 404, { error: 'route tidak ada' });
   } catch (e) {
     return send(res, 500, { error: String(e).slice(0, 200) });
