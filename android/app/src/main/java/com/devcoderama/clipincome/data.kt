@@ -7,7 +7,7 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-/** Satu baris laporan harian clipping (tabel public.daily_reports di Supabase). */
+/** Satu baris laporan clipping dari API ClipIncome (per user). */
 data class ReportRow(
     val reportDate: LocalDate?,
     val campaign: String,
@@ -79,7 +79,7 @@ data class ClipData(
     val reports: List<ReportRow>,
     val channels: List<ChannelRow>,
     val fetchedAtMillis: Long,
-    /** View realtime YouTube per video ID (tabel public.yt_views). */
+    /** View realtime YouTube per video ID dari API ClipIncome. */
     val ytViews: Map<String, Long> = emptyMap(),
     /** Null bila data payout belum ada — kartu disembunyikan, bukan Rp0 palsu. */
     val payout: PayoutStatus? = null,

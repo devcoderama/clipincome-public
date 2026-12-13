@@ -395,6 +395,17 @@ fun ClipIncomeApp() {
                 .background(Bg)
         ) {
             when {
+                // Tab Lainnya harus selalu bisa dibuka walau data belum
+                // termuat: token akses, tema, dan wallpaper ada di
+                // Pengaturan. Tanpa ini user baru terkunci di layar error.
+                tab == 4 && selectedChannel == null -> {
+                    val d = data ?: ClipData(emptyList(), emptyList(), 0L)
+                    when (lainnyaPage) {
+                        "target" -> TargetScreen(d)
+                        "pengaturan" -> SettingsScreen(d) { load() }
+                        else -> LainnyaScreen { lainnyaPage = it }
+                    }
+                }
                 loading && data == null -> Column(
                     Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.Center,
@@ -414,6 +425,11 @@ fun ClipIncomeApp() {
                     Text("Gagal memuat data", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                     Spacer(Modifier.height(8.dp))
                     Text(error!!, color = Muted)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Isi token akses di Lainnya → Pengaturan, lalu muat ulang.",
+                        color = Muted, fontSize = 13.sp,
+                    )
                     Spacer(Modifier.height(16.dp))
                     Button(onClick = { load() }) { Text("Coba lagi") }
                 }
@@ -926,41 +942,6 @@ private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
                 fontSize = 13.sp,
                 modifier = Modifier.padding(bottom = 12.dp),
             )
-            WhiteCard {
-                var urlText by remember { mutableStateOf("") }
-                var campaignText by remember { mutableStateOf("") }
-                var minText by remember { mutableStateOf("1000") }
-                var trackMsg by remember { mutableStateOf<String?>(null) }
-                Text("Pantau video via URL", fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(urlText, { urlText = it }, label = { Text("URL YouTube") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(campaignText, { campaignText = it }, label = { Text("Campaign") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(minText, { minText = it }, label = { Text("Ambang min CPM (views)") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(10.dp))
-                Button(onClick = {
-                    Thread {
-                        runCatching { Api.track(urlText.trim(), campaignText.trim(), minText.toIntOrNull() ?: 1000) }
-                            .onSuccess {
-                                android.os.Handler(android.os.Looper.getMainLooper()).post { onRefresh() }
-                            }
-                            .onFailure { e ->
-                                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                    trackMsg = e.message
-                                }
-                            }
-                    }.start()
-                }) { Text("Pantau") }
-                trackMsg?.let {
-                    Spacer(Modifier.height(8.dp))
-                    Text(it, color = Muted, fontSize = 13.sp)
-                }
-            }
-            Spacer(Modifier.height(12.dp))
         }
         if (rows.isEmpty()) {
             item {
@@ -1045,10 +1026,10 @@ private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
                             when {
                                 ambang == null -> row.status
                                 siap -> "Siap submit ✓"
-                                ambang != null && views >= ambang * 0.8 -> "Early submit ≥80% ✓"
+                                ambang != null && views >= ambang * 0.8 -> "ambang ${formatCount(ambang.toLong())} • Early ≥80% ✓"
                                 else -> "ambang ${formatCount(ambang.toLong())}"
                             },
-                            color = if (siap) Green else Muted,
+                            color = if (siap || (ambang != null && views >= ambang * 0.8)) Green else Muted,
                             fontSize = 13.sp,
                             fontWeight = if (siap) FontWeight.Bold else FontWeight.Normal,
                         )
@@ -1074,6 +1055,43 @@ private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
                 }
             }
         }
+        item {
+            Spacer(Modifier.height(4.dp))
+            WhiteCard {
+            var urlText by remember { mutableStateOf("") }
+            var campaignText by remember { mutableStateOf("") }
+            var minText by remember { mutableStateOf("1000") }
+            var trackMsg by remember { mutableStateOf<String?>(null) }
+            Text("Pantau video via URL", fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(urlText, { urlText = it }, label = { Text("URL YouTube") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(campaignText, { campaignText = it }, label = { Text("Campaign") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(minText, { minText = it }, label = { Text("Ambang min CPM (views)") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(10.dp))
+            Button(onClick = {
+                Thread {
+                    runCatching { Api.track(urlText.trim(), campaignText.trim(), minText.toIntOrNull() ?: 1000) }
+                        .onSuccess {
+                            android.os.Handler(android.os.Looper.getMainLooper()).post { onRefresh() }
+                        }
+                        .onFailure { e ->
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                trackMsg = e.message
+                            }
+                        }
+                }.start()
+            }) { Text("Pantau") }
+            trackMsg?.let {
+                Spacer(Modifier.height(8.dp))
+                Text(it, color = Muted, fontSize = 13.sp)
+            }
+            }
+            }
         item { Spacer(Modifier.height(16.dp)) }
     }
 }
@@ -1405,7 +1423,8 @@ private fun SettingsScreen(data: ClipData, onRefresh: () -> Unit) {
             WhiteCard {
                 Text("Sumber data", fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Data dari API ClipIncome (Vercel). Isi token akses kamu, " +
+                    "Data dari API ClipIncome (Vercel) + database Supabase khusus " +
+                        "ClipIncome publik, terpisah per user. Isi token akses kamu, " +
                         "lalu muat ulang. Login konten.com/Whop/Ternak pakai akunmu sendiri.",
                     color = Muted, fontSize = 13.sp,
                 )
@@ -1441,8 +1460,8 @@ private fun SettingsScreen(data: ClipData, onRefresh: () -> Unit) {
             WhiteCard {
                 Text("ClipIncome ${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Catatan penghasilan clipping konten.com + Whop. " +
-                        "Tampilan mengikuti referensi iSpend; data murni dari database sendiri.",
+                    "Catatan penghasilan clipping konten.com + Whop + Ternak Klip. " +
+                        "Tampilan mengikuti referensi iSpend; data dari API ClipIncome.",
                     color = Muted, fontSize = 13.sp,
                 )
             }

@@ -4,9 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// Anon key Supabase disuntikkan saat build (-PsupabaseAnonKey=...), tidak
-// pernah ditulis di source/repo. Anon key aman di aplikasi: akses dibatasi
-// RLS (select/insert/update tabel clipping saja), bukan service_role.
+// URL API disuntikkan saat build (-PapiUrl=...). Tidak ada key/secret di
+// aplikasi: YouTube API key dan key database hanya di server (Vercel).
 val apiUrl = (project.findProperty("apiUrl") as String?) ?: ""
 
 android {
@@ -17,8 +16,8 @@ android {
         applicationId = "com.devcoderama.clipincomepublic"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         buildConfigField("String", "API_URL", "\"$apiUrl\"")
     }
 

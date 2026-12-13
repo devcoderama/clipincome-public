@@ -4,15 +4,19 @@ Aplikasi Android pemantau pendapatan clipping (konten.com / Whop / Ternak Klip)
 untuk 3 user. UI sama seperti ClipIncome pribadi: Beranda, Grafik, Channel,
 Submit, Lainnya (Target + Pengaturan).
 
-| Beranda | Grafik | Channel | Submit | Lainnya |
-|---|---|---|---|---|
-| ![Beranda](screenshots/beranda.png) | ![Grafik](screenshots/grafik.png) | ![Channel](screenshots/channel.png) | ![Submit](screenshots/submit.png) | ![Lainnya](screenshots/lainnya.png) |
+| Beranda | Grafik | Channel |
+|---|---|---|
+| ![Beranda](screenshots/beranda.png) | ![Grafik](screenshots/grafik.png) | ![Channel](screenshots/channel.png) |
+
+| Submit | Lainnya | Pengaturan |
+|---|---|---|
+| ![Submit](screenshots/submit.png) | ![Lainnya](screenshots/lainnya.png) | ![Pengaturan](screenshots/pengaturan.png) |
 
 > Screenshot di atas memakai data contoh.
 
 ## Cara pakai
 
-1. **Install APK** — unduh `ClipIncomePublic-v0.1.0.apk` dari operator,
+1. **Install APK** — unduh `ClipIncomePublic-v0.1.1.apk` dari [GitHub Releases](https://github.com/devcoderama/clipincome-public/releases/tag/v0.1.1),
    izinkan install dari sumber tidak dikenal bila diminta Android.
 2. **Isi token akses** — buka tab **Lainnya → Pengaturan**, tempel token akses
    yang diberikan operator, tekan **Simpan token + muat ulang**.
@@ -23,7 +27,7 @@ Submit, Lainnya (Target + Pengaturan).
    Refresh dibatasi: manual, maksimal tiap 2 jam, supaya akun aman.
 4. **Refresh data** — tombol **Muat ulang data** di Pengaturan.
    Views YouTube realtime diambil server, bukan dari HP.
-5. **Tambah video belum submit via URL** — tab **Submit**, isi form
+5. **Tambah video belum submit via URL** — tab **Submit**, gulir ke bawah, isi form
    **Pantau video via URL**: tempel URL YouTube, nama campaign, dan ambang
    min CPM (views), lalu tekan **Pantau**. Judul, channel, dan views diambil
    otomatis. Video yang belum submit hanya masuk dari URL manual ini;
