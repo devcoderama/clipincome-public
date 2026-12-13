@@ -16,13 +16,16 @@ Submit, Lainnya (Target + Pengaturan).
 
 ## Cara pakai
 
-1. **Install APK** — unduh `ClipIncomePublic-v0.1.1.apk` dari [GitHub Releases](https://github.com/devcoderama/clipincome-public/releases/tag/v0.1.1),
+1. **Install APK** — unduh APK terbaru dari [GitHub Releases](https://github.com/devcoderama/clipincome-public/releases),
    izinkan install dari sumber tidak dikenal bila diminta Android.
 2. **Isi token akses** — buka tab **Lainnya → Pengaturan**, tempel token akses
    yang diberikan operator, tekan **Simpan token + muat ulang**.
    Token tiap user berbeda dan data tiap user terpisah.
-3. **Login platform clipping** — login konten.com / Whop / Ternak Klip memakai
-   **akunmu sendiri**. Data analitik (video yang sudah di-submit, status,
+3. **Login platform clipping** — tab **Lainnya → Akun Campaign**, tekan
+   **Login / Buka** pada konten.com / Whop / Ternak Klip. Login dibuka
+   layar penuh seperti tab baru di dalam aplikasi; sesudah login berhasil
+   kamu otomatis kembali ke Akun Campaign dengan status **Tersambung ✓**.
+   Login memakai **akunmu sendiri**, sesi tersimpan di HP. Data analitik (video yang sudah di-submit, status,
    estimasi payout, bisa dicairkan) diambil dari sesimu dan dikirim ke API.
    Refresh dibatasi: manual, maksimal tiap 2 jam, supaya akun aman.
 4. **Refresh data** — tombol **Muat ulang data** di Pengaturan.

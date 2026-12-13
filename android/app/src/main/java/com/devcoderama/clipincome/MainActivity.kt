@@ -6,7 +6,10 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -1870,39 +1873,85 @@ private fun TargetFormScreen(
     }
 }
 
+// Deteksi login berhasil dari URL akhir WebView. Halaman OAuth perantara
+// (Google/Apple) bukan sukses. Aturan konservatif per platform; pola
+// Whop/Ternak Klip hasil riset karyawan Bansos, belum terverifikasi ke
+// halaman login nyata selain pola umum dashboard.
+private fun isLoginSuccess(platform: String, url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val u = url.lowercase()
+    if (u.contains("accounts.google.com") || u.contains("appleid.apple.com")) return false
+    val uri = runCatching { android.net.Uri.parse(u) }.getOrNull() ?: return false
+    val host = uri.host ?: return false
+    val path = uri.path ?: "/"
+    val authPage = listOf("/login", "/signin", "/sign-in", "/signup", "/register", "/auth", "/masuk", "/daftar")
+        .any { path.startsWith(it) }
+    if (authPage) return false
+    return when (platform) {
+        "konten.com" -> host.endsWith("konten.com") &&
+            (path.startsWith("/clipper-") || path.startsWith("/dashboard"))
+        "Whop" -> (host == "whop.com" || host == "www.whop.com" || host == "app.whop.com") &&
+            listOf("/home", "/dashboard", "/joined", "/library", "/settings", "/membership", "/@")
+                .any { path.startsWith(it) }
+        "Ternak Klip" -> host == "app.ternakklip.com" &&
+            (path == "/" || listOf("/dashboard", "/campaign", "/connected", "/earning", "/profile", "/home")
+                .any { path.startsWith(it) })
+        else -> false
+    }
+}
+
 @Composable
 private fun AkunScreen(onSynced: () -> Unit) {
     val context = LocalContext.current
+    val prefs = remember {
+        context.getSharedPreferences("clipincome", android.content.Context.MODE_PRIVATE)
+    }
     var platform by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf<String?>(null) }
     var syncing by remember { mutableStateOf(false) }
+    var connectedTick by remember { mutableIntStateOf(0) }
     val webViews = remember { mutableMapOf<String, android.webkit.WebView>() }
     val platforms = listOf(
         Triple("konten.com", "https://konten.com/clipper-analytic", "Analitik + pendapatan konten.com"),
         Triple("Whop", "https://whop.com", "Campaign Whop (The Clip Ship)"),
         Triple("Ternak Klip", "https://app.ternakklip.com", "Campaign Ternak Klip"),
     )
+
+    fun markConnected(name: String) {
+        prefs.edit().putBoolean("connected_$name", true).apply()
+        android.webkit.CookieManager.getInstance().flush()
+        connectedTick++
+        status = "$name tersambung ✓ Sesi tersimpan di HP ini, tinggal tekan Sinkron."
+        platform = null
+    }
+
     Column(
         Modifier.fillMaxSize().padding(horizontal = 18.dp)
             .verticalScroll(rememberScrollState())
     ) {
         SectionTitle("Sambungkan akun")
         Text(
-            "Login pakai akunmu sendiri di dalam aplikasi. Sesi tersimpan " +
-                "di HP ini, tidak dikirim ke server. Tombol Sinkron membaca " +
-                "halaman analitik dari sesi itu lalu mengirim ringkasannya " +
-                "ke server ClipIncome.",
+            "Login pakai akunmu sendiri di dalam aplikasi. Login dibuka " +
+                "layar penuh seperti tab baru; sesudah login berhasil kamu " +
+                "otomatis kembali ke sini. Sesi tersimpan di HP ini, tidak " +
+                "dikirim ke server. Tombol Sinkron membaca halaman analitik " +
+                "dari sesi itu lalu mengirim ringkasannya ke server ClipIncome.",
             color = Muted, fontSize = 13.sp,
         )
         Spacer(Modifier.height(12.dp))
         platforms.forEach { (name, url, desc) ->
+            val connected = remember(connectedTick) { prefs.getBoolean("connected_$name", false) }
             WhiteCard {
-                Text(name, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(name, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    if (connected) Text("Tersambung ✓", color = Green, fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold)
+                }
                 Text(desc, color = Muted, fontSize = 13.sp)
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = { platform = if (platform == name) null else name }) {
-                        Text(if (platform == name) "Tutup" else "Login / Buka")
+                    Button(onClick = { platform = name }) {
+                        Text(if (connected) "Buka" else "Login / Buka")
                     }
                     OutlinedButton(
                         enabled = !syncing,
@@ -1948,9 +1997,7 @@ private fun AkunScreen(onSynced: () -> Unit) {
                                                 }
                                             }
                                             payload.put("reports", reports)
-                                            Api.token = context.getSharedPreferences(
-                                                "clipincome", android.content.Context.MODE_PRIVATE
-                                            ).getString("api_token", "") ?: ""
+                                            Api.token = prefs.getString("api_token", "") ?: ""
                                             Api.ingest(payload)
                                         }.getOrElse { "Sinkron gagal: ${it.message}" }
                                         android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -1964,24 +2011,6 @@ private fun AkunScreen(onSynced: () -> Unit) {
                         },
                     ) { Text(if (syncing) "Menyinkronkan…" else "Sinkron") }
                 }
-                if (platform == name) {
-                    Spacer(Modifier.height(12.dp))
-                    AndroidView(
-                        factory = { ctx ->
-                            android.webkit.WebView(ctx).apply {
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                android.webkit.CookieManager.getInstance()
-                                    .setAcceptThirdPartyCookies(this, true)
-                                webViewClient = android.webkit.WebViewClient()
-                                webViews[name] = this
-                                loadUrl(url)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().height(520.dp)
-                            .clip(RoundedCornerShape(14.dp)),
-                    )
-                }
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -1991,5 +2020,89 @@ private fun AkunScreen(onSynced: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
     }
-}
 
+    // WebView login layar penuh seperti tab aplikasi baru, tetap di
+    // aplikasi yang sama. Login berhasil -> otomatis kembali ke sini.
+    val open = platforms.firstOrNull { it.first == platform }
+    if (open != null) {
+        val (name, url, _) = open
+        Dialog(
+            onDismissRequest = { platform = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Column(Modifier.fillMaxSize().background(CardWhite)) {
+                Row(
+                    Modifier.fillMaxWidth().background(Bg)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = {
+                        val wv = webViews[name]
+                        if (wv != null && wv.canGoBack()) wv.goBack() else platform = null
+                    }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Kembali")
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(name, fontWeight = FontWeight.Bold)
+                        Text("Login di sini, sesudah berhasil otomatis kembali",
+                            color = Muted, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { platform = null }) { Text("Tutup") }
+                }
+                AndroidView(
+                    factory = { ctx ->
+                        val wv = webViews[name] ?: android.webkit.WebView(ctx).also { webViews[name] = it }
+                        (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                        wv.apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.setSupportMultipleWindows(true)
+                            android.webkit.CookieManager.getInstance().apply {
+                                setAcceptCookie(true)
+                                setAcceptThirdPartyCookies(wv, true)
+                            }
+                            webChromeClient = object : android.webkit.WebChromeClient() {
+                                override fun onCreateWindow(
+                                    view: android.webkit.WebView?, isDialog: Boolean,
+                                    isUserGesture: Boolean, resultMsg: android.os.Message?,
+                                ): Boolean {
+                                    // Popup OAuth dibuka di WebView yang sama.
+                                    val transport = resultMsg?.obj as?
+                                        android.webkit.WebView.WebViewTransport ?: return false
+                                    transport.webView = wv
+                                    resultMsg.sendToTarget()
+                                    return true
+                                }
+                            }
+                            webViewClient = object : android.webkit.WebViewClient() {
+                                private fun check(u: String?) {
+                                    if (isLoginSuccess(name, u)) {
+                                        android.os.Handler(android.os.Looper.getMainLooper())
+                                            .postDelayed({ if (platform == name) markConnected(name) }, 700)
+                                    }
+                                }
+                                override fun onPageFinished(view: android.webkit.WebView?, u: String?) {
+                                    super.onPageFinished(view, u)
+                                    android.webkit.CookieManager.getInstance().flush()
+                                    check(u)
+                                }
+                                override fun doUpdateVisitedHistory(
+                                    view: android.webkit.WebView?, u: String?, isReload: Boolean,
+                                ) {
+                                    super.doUpdateVisitedHistory(view, u, isReload)
+                                    check(u)
+                                }
+                            }
+                            loadUrl(url)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                )
+            }
+        }
+        BackHandler {
+            val wv = webViews[name]
+            if (wv != null && wv.canGoBack()) wv.goBack() else platform = null
+        }
+    }
+}
