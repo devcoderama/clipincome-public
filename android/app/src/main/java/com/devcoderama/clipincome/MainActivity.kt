@@ -149,6 +149,9 @@ fun saveTargets(context: android.content.Context) {
     }
     context.getSharedPreferences("clipincome", android.content.Context.MODE_PRIVATE)
         .edit().putString("targets_json", arr.toString()).apply()
+    // Tersimpan per user lewat API/database (cache lokal tetap jalan
+    // bila tabel belum dibuat / offline).
+    Thread { runCatching { Api.saveTargets(arr) } }.start()
 }
 
 private val Blue get() = currentPalette.primary
@@ -291,18 +294,8 @@ fun ClipIncomeApp() {
                 )
             }
         } else {
-            listOf(
-                TargetItem(
-                    id = "motor",
-                    name = prefs.getString("target_name", "Omoway OMO X Smart")
-                        ?: "Omoway OMO X Smart",
-                    price = prefs.getLong("target_price", 46_900_000L),
-                    dateText = prefs.getString("target_date", "2027-03-20") ?: "2027-03-20",
-                    manual = prefs.getLong("target_manual", 0L),
-                    imageFile = if (java.io.File(context.filesDir, "target.jpg").exists())
-                        "target.jpg" else null,
-                )
-            ).also { targets = it; saveTargets(context) }
+            // User baru: target kosong. Tidak ada target bawaan.
+            emptyList()
         }
         val file = java.io.File(context.filesDir, "wallpaper.jpg")
         if (file.exists()) {
@@ -337,6 +330,22 @@ fun ClipIncomeApp() {
                 if (Api.token.isBlank()) throw TokenInvalidException()
                 val fetched = Api.fetch()
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    // Target dari database per user menimpa cache lokal.
+                    fetched.targetsJson?.let { tj ->
+                        runCatching {
+                            val arr = org.json.JSONArray(tj)
+                            targets = List(arr.length()) { i ->
+                                val o = arr.getJSONObject(i)
+                                TargetItem(o.getString("id"), o.getString("name"),
+                                    o.getLong("price"), o.getString("date"),
+                                    o.optLong("manual", 0L),
+                                    if (o.isNull("image")) null else o.optString("image").ifBlank { null })
+                            }
+                            context.getSharedPreferences("clipincome",
+                                android.content.Context.MODE_PRIVATE)
+                                .edit().putString("targets_json", tj).apply()
+                        }
+                    }
                     data = fetched
                     loading = false
                     if (tokenValid != true) {
@@ -1123,33 +1132,20 @@ private fun StatusChip(status: String) {
 
 @Composable
 private fun IncomeRow(row: ReportRow, colorIndex: Int, ytViews: Long? = null) {
-    val context = LocalContext.current
+    var showDetail by remember { mutableStateOf(false) }
+    if (showDetail) VideoDetailDialog(row) { showDetail = false }
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable {
-                if (row.videoUrl.isNotBlank()) {
-                    runCatching {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(row.videoUrl)))
-                    }
-                }
-            }
+            .clickable { showDetail = true }
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            Modifier
-                .size(46.dp)
-                .clip(CircleShape)
-                .background(CategoryColors[colorIndex % CategoryColors.size].copy(alpha = 0.14f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(campaignEmoji(row.campaign), fontSize = 20.sp)
-        }
+        VideoThumbnail(row)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                row.campaign,
+                shortCampaign(row.campaign),
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1212,10 +1208,15 @@ private fun HomeScreen(data: ClipData) {
     val nextPayoutDate = upcoming.mapNotNull { it.payoutDate }.minOrNull()
     val nextPayoutTotal = upcoming.filter { it.payoutDate == nextPayoutDate }
         .sumOf { it.estPayout ?: 0 }
-    val thisMonth = approved.filter {
+    val thisMonthComputed = approved.filter {
         val d = it.incomeDate
         d != null && d.year == today.year && d.month == today.month
     }.sumOf { it.estPayout ?: 0 }
+    // Bulan ini dari earnings/summary thisMonth; cadangan hitungan
+    // approved bulan berjalan; jangan Rp0 bila ada data approved.
+    val thisMonth = data.payout?.bulanIni?.takeIf { it > 0 }
+        ?: thisMonthComputed.takeIf { it > 0 }
+        ?: data.totalApproved
     val byPlatform = approved.groupBy { it.platform.ifBlank { "lainnya" } }
         .mapValues { (_, rows) -> rows.sumOf { it.estPayout ?: 0 } }
         .entries.sortedByDescending { it.value }
@@ -1445,11 +1446,15 @@ private fun ChartsScreen(data: ClipData) {
     // Pasangan (sekarang di platform, proyeksi view YT realtime).
     fun pair(rows: List<ReportRow>) =
         rows.sumOf { it.estPayout ?: 0 } to rows.sumOf { data.projectedOf(it) }
-    val byCampaign = approved.groupBy { it.campaign }
+    val byCampaign = approved.groupBy { shortCampaign(it.campaign) }
         .mapValues { (_, rows) -> pair(rows) }
         .entries.sortedByDescending { it.value.second }
-    val byPayout = approved.filter { it.payoutDate != null }
-        .groupBy { it.payoutDate!! }
+    // Per tanggal cair: payout_date bila ada, cadangan approved_at
+    // (status_date) lalu tanggal submit — jangan kosong bila ada approved.
+    val byPayout = approved.mapNotNull { row ->
+            (row.payoutDate ?: row.statusDate ?: row.reportDate)?.let { it to row }
+        }
+        .groupBy({ it.first }, { it.second })
         .mapValues { (_, rows) -> pair(rows) }
         .entries.sortedBy { it.key }
     val byChannel = approved.groupBy { it.channel }
@@ -1559,7 +1564,8 @@ private fun ChartsScreen(data: ClipData) {
                         ) {
                             Text("${index + 1}", color = Muted, fontWeight = FontWeight.Bold)
                             Spacer(Modifier.width(12.dp))
-                            Text(channel, Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                            Text(channel.removePrefix("@"), Modifier.weight(1f), fontWeight = FontWeight.SemiBold,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
                             AmountPair(values.first, values.second)
                         }
                     }
@@ -1571,12 +1577,135 @@ private fun ChartsScreen(data: ClipData) {
 }
 
 @Composable
+private fun PendingProgress(row: ReportRow, ytViews: Long?) {
+    // Bar persenan video pending: views vs ambang min, kayak Belum Submit.
+    val ambang = row.minCpm ?: return
+    if (ambang <= 0) return
+    val views = ytViews ?: (row.views ?: 0).toLong()
+    val progress = (views.toFloat() / ambang).coerceIn(0f, 1f)
+    Spacer(Modifier.height(6.dp))
+    LinearProgressIndicator(
+        progress = { progress },
+        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+        color = Blue,
+        trackColor = Blue.copy(alpha = 0.15f),
+    )
+    Text(
+        "${formatCount(views)} / ${formatCount(ambang.toLong())} views • ${(progress * 100).toInt()}% dari ambang",
+        color = Muted, fontSize = 12.sp,
+    )
+}
+
+@Composable
+private fun VideoThumbnail(row: ReportRow) {
+    // Thumbnail video: ytimg dari video_id, cadangan emoji campaign.
+    var bitmap by remember(row.videoId) {
+        mutableStateOf<android.graphics.Bitmap?>(null)
+    }
+    LaunchedEffect(row.videoId, row.thumbnailUrl) {
+        val id = row.videoId ?: return@LaunchedEffect
+        bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                java.net.URL(row.thumbnailUrl.ifBlank { "https://i.ytimg.com/vi/$id/hqdefault.jpg" })
+                    .openStream().use { android.graphics.BitmapFactory.decodeStream(it) }
+            }.getOrNull()
+        }
+    }
+    Box(
+        Modifier.size(width = 54.dp, height = 72.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Blue.copy(alpha = 0.12f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            androidx.compose.foundation.Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Thumbnail video",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            )
+        } else {
+            Text(campaignEmoji(row.campaign), fontSize = 22.sp)
+        }
+    }
+}
+
+@Composable
+private fun VideoDetailDialog(row: ReportRow, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val hashtags = Regex("#[\\p{L}\\p{N}_]+").findAll(row.description)
+        .map { it.value }.distinct().toList()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(row.title.ifBlank { row.campaign }, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    VideoThumbnail(row)
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text("${row.channel} • ${shortCampaign(row.campaign)}",
+                            color = Muted, fontSize = 13.sp)
+                        Text("${formatCount(row.views?.toLong())} views • ${row.status}",
+                            color = Muted, fontSize = 13.sp)
+                        if ((row.estPayout ?: 0) > 0) {
+                            Text("+" + formatRupiah(row.estPayout ?: 0),
+                                color = Green, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                if (row.isPending) PendingProgress(row, null)
+                if (row.description.isNotBlank()) {
+                    Spacer(Modifier.height(12.dp))
+                    Text("Deskripsi", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(row.description, color = Muted, fontSize = 13.sp)
+                }
+                if (hashtags.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    Text("Hashtag / tag", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(hashtags.joinToString(" "), color = Blue, fontSize = 13.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(row.videoUrl)))
+                }
+            }) { Text("Buka di YouTube") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Tutup") } },
+    )
+}
+
+@Composable
 private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
     val context = LocalContext.current
     val rows = data.belumSubmit
+    var showTrackPage by remember { mutableStateOf(false) }
+    var trackMsg by remember { mutableStateOf<String?>(null) }
+    var detailRow by remember { mutableStateOf<ReportRow?>(null) }
+    detailRow?.let { VideoDetailDialog(it) { detailRow = null } }
+    if (showTrackPage) {
+        TrackVideoPage(
+            onBack = { showTrackPage = false },
+            onDone = { msg ->
+                showTrackPage = false
+                trackMsg = msg
+                if (msg.startsWith("Video dipantau")) onRefresh()
+            },
+        )
+        return
+    }
     LazyColumn(Modifier.padding(horizontal = 18.dp)) {
         item {
-            SectionTitle("Belum di-submit")
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { SectionTitle("Belum di-submit") }
+                IconButton(onClick = { showTrackPage = true }) {
+                    Icon(Icons.Filled.Add, contentDescription = "Pantau video via URL", tint = Blue)
+                }
+            }
             Text(
                 "${rows.size} video sudah upload, menunggu views mencapai ambang submit",
                 color = Muted,
@@ -1615,25 +1744,11 @@ private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 12.dp)
-                    .clickable(enabled = row.videoUrl.isNotBlank()) {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse(row.videoUrl))
-                            )
-                        }
-                    },
+                    .clickable { detailRow = row },
             ) {
                 Column(Modifier.padding(18.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(Blue.copy(alpha = 0.12f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(campaignEmoji(row.campaign), fontSize = 22.sp)
-                        }
+                        VideoThumbnail(row)
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
@@ -1696,53 +1811,67 @@ private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
                 }
             }
         }
-        item {
-            Spacer(Modifier.height(4.dp))
-            WhiteCard {
-            var urlText by remember { mutableStateOf("") }
-            var campaignText by remember { mutableStateOf("") }
-            var minText by remember { mutableStateOf("1000") }
-            var trackMsg by remember { mutableStateOf<String?>(null) }
-            Text("Pantau video via URL", fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(urlText, { urlText = it }, label = { Text("URL YouTube") },
-                singleLine = true, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(campaignText, { campaignText = it }, label = { Text("Campaign") },
-                singleLine = true, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(minText, { minText = it }, label = { Text("Ambang min CPM (views)") },
-                singleLine = true, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(10.dp))
-            Button(
-                enabled = urlText.isNotBlank(),
-                onClick = {
+        trackMsg?.let { msg ->
+            item { Text(msg, color = Muted, fontSize = 13.sp,
+                modifier = Modifier.padding(bottom = 12.dp)) }
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+@Composable
+private fun TrackVideoPage(onBack: () -> Unit, onDone: (String) -> Unit) {
+    val context = LocalContext.current
+    var urlText by remember { mutableStateOf("") }
+    var campaignText by remember { mutableStateOf("") }
+    var minText by remember { mutableStateOf("1000") }
+    var busy by remember { mutableStateOf(false) }
+    Column(
+        Modifier.fillMaxSize().padding(horizontal = 18.dp)
+            .verticalScroll(rememberScrollState())
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Kembali", tint = Ink)
+            }
+            Text("Pantau video via URL", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Video yang belum di-submit dipantau views-nya sampai mencapai ambang.",
+            color = Muted, fontSize = 13.sp,
+        )
+        Spacer(Modifier.height(16.dp))
+        OutlinedTextField(urlText, { urlText = it }, label = { Text("URL YouTube") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(campaignText, { campaignText = it },
+            label = { Text("Campaign") }, singleLine = true,
+            modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(minText, { minText = it },
+            label = { Text("Ambang min CPM (views)") }, singleLine = true,
+            modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(16.dp))
+        Button(
+            enabled = urlText.isNotBlank() && !busy,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = {
+                busy = true
                 val ctx = context
                 Thread {
                     Api.token = ctx.getSharedPreferences("clipincome",
                         android.content.Context.MODE_PRIVATE)
                         .getString("api_token", "") ?: ""
-                    runCatching { Api.track(urlText.trim(), campaignText.trim(), minText.toIntOrNull() ?: 1000) }
-                        .onSuccess {
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                trackMsg = "Video dipantau, muncul di daftar Belum Submit."
-                                onRefresh()
-                            }
-                        }
-                        .onFailure { e ->
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                trackMsg = e.message
-                            }
-                        }
+                    val msg = runCatching {
+                        Api.track(urlText.trim(), campaignText.trim(),
+                            minText.toIntOrNull() ?: 1000)
+                        "Video dipantau, muncul di daftar Belum Submit."
+                    }.getOrElse { it.message ?: "Gagal memantau video" }
+                    android.os.Handler(android.os.Looper.getMainLooper()).post { onDone(msg) }
                 }.start()
-            }) { Text("Pantau") }
-            trackMsg?.let {
-                Spacer(Modifier.height(8.dp))
-                Text(it, color = Muted, fontSize = 13.sp)
-            }
-            }
-            }
-        item { Spacer(Modifier.height(16.dp)) }
+            },
+        ) { Text(if (busy) "Memantau…" else "Pantau") }
     }
 }
 
@@ -1806,7 +1935,8 @@ private fun LainnyaScreen(onOpen: (String) -> Unit) {
 private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
     val totals = data.approved.groupBy { it.channel }
         .mapValues { (_, rows) -> rows.sumOf { it.estPayout ?: 0 } }
-    val names = (data.channels.map { it.name } + totals.keys).distinct()
+    val pendingByChannel = data.pending.groupBy { it.channel }
+    val names = (data.channels.map { it.name } + totals.keys + pendingByChannel.keys).distinct()
         .sortedByDescending { totals[it] ?: 0 }
     LazyColumn(Modifier.padding(horizontal = 18.dp)) {
         item {
@@ -1850,6 +1980,7 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
                             listOfNotNull(
                                 channel?.handle?.ifBlank { null },
                                 "$videos video tercatat",
+                                pendingByChannel[name]?.size?.let { "$it pending" },
                                 channel?.totalSubs?.let { "${formatCount(it.toLong())} subs" },
                                 data.viewsSubmittedOf(name).takeIf { it > 0 }
                                     ?.let { "${formatCount(it)} views" },
@@ -1866,7 +1997,12 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
                             fontWeight = FontWeight.ExtraBold,
                             color = if ((totals[name] ?: 0) > 0) Green else Muted,
                         )
-                        Text("approved", color = Muted, fontSize = 12.sp)
+                        Text(
+                            pendingByChannel[name]?.size?.let { "approved • $it pending" }
+                                ?: "approved",
+                            color = if (pendingByChannel[name] != null) Amber else Muted,
+                            fontSize = 12.sp,
+                        )
                     }
                 }
             }
@@ -1877,6 +2013,8 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
 
 @Composable
 private fun ChannelDetailScreen(data: ClipData, channelName: String) {
+    var detailRow by remember { mutableStateOf<ReportRow?>(null) }
+    detailRow?.let { VideoDetailDialog(it) { detailRow = null } }
     val rows = data.reports.filter { it.channel == channelName }
         .sortedByDescending { it.reportDate ?: LocalDate.MIN }
     val approved = rows.filter { it.isApproved }
@@ -1931,24 +2069,23 @@ private fun ChannelDetailScreen(data: ClipData, channelName: String) {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
+                                    .clickable { detailRow = row }
                                     .padding(vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Box(
-                                    Modifier
-                                        .size(46.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFFEEF1F6)),
-                                    contentAlignment = Alignment.Center,
-                                ) { Text(campaignEmoji(row.campaign), fontSize = 20.sp) }
+                                VideoThumbnail(row)
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text(row.campaign, fontWeight = FontWeight.SemiBold)
+                                    Text(shortCampaign(row.campaign), fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(
                                         "${formatDateShort(row.reportDate)} • ${row.platform.ifBlank { "platform" }} ${formatCount(row.views?.toLong())}" +
                                             (data.ytViewsOf(row)?.let { " • YT ${formatCount(it)}" } ?: ""),
                                         color = Muted, fontSize = 13.sp,
                                     )
+                                    if (row.isPending) {
+                                        PendingProgress(row, data.ytViewsOf(row))
+                                    }
                                 }
                                 StatusChip(row.status.ifBlank { "-" })
                             }

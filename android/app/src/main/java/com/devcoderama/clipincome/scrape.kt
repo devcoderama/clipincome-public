@@ -364,9 +364,19 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
         pickLong(o, "min_views_at_submit")?.let { row.put("min_cpm", it) }
         pickLong(o, "max_views_at_submit")?.let { row.put("full_cpm", it) }
         pick(o, "submitted_at", "created_at")?.let { row.put("upload_time", it) }
-        pickLong(o, "min_views_at_submit")?.let { row.put("min_cpm", it) }
-        pickLong(o, "max_views_at_submit")?.let { row.put("full_cpm", it) }
-        pick(o, "submitted_at", "created_at")?.let { row.put("upload_time", it) }
+        // Tanggal buat kartu Bulan ini: approved_at (status) + submitted_at.
+        pick(o, "approved_at", "reviewed_at", "submitted_at", "created_at")?.let {
+            row.put("status_date", it.take(10))
+        }
+        pick(o, "submitted_at", "created_at")?.let {
+            row.put("report_date", it.take(10))
+        }
+        pick(o, "description")?.let { row.put("description", it.take(4000)) }
+        pick(o, "thumbnail_url", "thumbnail")?.let { row.put("thumbnail_url", it) }
+        pick(o, "payout_date", "payout_at", "estimated_payout_date",
+            "withdrawal_date", "paid_at")?.let {
+            row.put("payout_date", it.take(10))
+        }
         reports.put(row)
     }
     if (reports.length() == 0) return null
@@ -622,6 +632,7 @@ fun fetchPlatformApi(platform: String, token: String?, cookieHeader: String?): A
                             val payout = org.json.JSONObject()
                                 .put("bisa_dicairkan", e.optLong("available"))
                                 .put("sedang_diproses", e.optLong("sedangDiproses"))
+                                .put("bulan_ini", e.optLong("thisMonth"))
                             r.payload.put("payout", payout)
                             note = "Bisa dicairkan Rp${e.optLong("available")}" +
                                 " • Sedang diproses Rp${e.optLong("sedangDiproses")}" +

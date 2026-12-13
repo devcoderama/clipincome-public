@@ -60,10 +60,11 @@ module.exports = async (req, res) => {
         database_belum_siap: true, pesan: DB_BELUM_SIAP,
         fetchedAt: new Date().toISOString(),
       });
-      const [reports, channels, payout] = await Promise.all([
+      const [reports, channels, payout, targets] = await Promise.all([
         sb(`/rest/v1/pub_reports?user_id=eq.${user}&order=report_date.desc&limit=1000`),
         sb(`/rest/v1/pub_channels?user_id=eq.${user}`),
         sb(`/rest/v1/pub_payout?user_id=eq.${user}`),
+        sb(`/rest/v1/pub_targets?user_id=eq.${user}`),
       ]);
       if (reports.status >= 400) return send(res, 200, {
         user, reports: [], channels: [], payout: null, ytViews: {},
@@ -82,8 +83,17 @@ module.exports = async (req, res) => {
       return send(res, 200, {
         user, reports: reports.json || [], channels: channels.json || [],
         payout: (payout.json || [])[0] || null, ytViews,
+        targets: targets.status < 400 ? ((targets.json || [])[0]?.targets || []) : null,
         fetchedAt: new Date().toISOString(),
       });
+    }
+    if (route === 'targets' && req.method === 'POST') {
+      if (!dbReady()) return send(res, 200, { ok: false, database_belum_siap: true });
+      const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+      const list = Array.isArray(body.targets) ? body.targets.slice(0, 50) : [];
+      const r = await sb('/rest/v1/pub_targets?on_conflict=user_id',
+        { method: 'POST', body: JSON.stringify({ user_id: user, targets: list }) });
+      return send(res, 200, { ok: r.status < 400, saved: list.length });
     }
     if (route === 'ingest' && req.method === 'POST') {
       if (!dbReady()) return send(res, 200, { ok: false, saved: 0, database_belum_siap: true, error: DB_BELUM_SIAP });
@@ -92,14 +102,28 @@ module.exports = async (req, res) => {
       const rows = (body.reports || []).slice(0, 200).map(r => ({ ...r, user_id: user }));
       let saved = 0;
       if (rows.length) {
-        const r = await sb('/rest/v1/pub_reports?on_conflict=user_id,video_id',
+        let r = await sb('/rest/v1/pub_reports?on_conflict=user_id,video_id',
           { method: 'POST', body: JSON.stringify(rows) });
+        if (r.status >= 400) {
+          // Kolom detail belum ada (migrasi 005 belum jalan): simpan
+          // tanpa kolom baru, jangan gagalkan sinkron.
+          const stripped = rows.map(({ status_date, payout_date, description, thumbnail_url, ...rest }) => rest);
+          r = await sb('/rest/v1/pub_reports?on_conflict=user_id,video_id',
+            { method: 'POST', body: JSON.stringify(stripped) });
+        }
         if (r.status >= 400) return send(res, 200, { ok: false, saved: 0, database_belum_siap: true, error: DB_BELUM_SIAP });
         saved = rows.length;
       }
       if (body.payout) {
-        await sb('/rest/v1/pub_payout?on_conflict=user_id',
+        const pr = await sb('/rest/v1/pub_payout?on_conflict=user_id',
           { method: 'POST', body: JSON.stringify({ ...body.payout, user_id: user }) });
+        if (pr.status >= 400) {
+          // Kolom bulan_ini belum ada (migrasi 003 belum jalan):
+          // simpan payout tanpa bulan_ini, jangan gagalkan sinkron.
+          const { bulan_ini, ...rest } = body.payout;
+          await sb('/rest/v1/pub_payout?on_conflict=user_id',
+            { method: 'POST', body: JSON.stringify({ ...rest, user_id: user }) });
+        }
       }
       if ((body.channels || []).length) {
         await sb('/rest/v1/pub_channels?on_conflict=user_id,name',

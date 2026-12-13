@@ -27,6 +27,8 @@ data class ReportRow(
     val payAtFull: Long? = null,
     /** Teks jam upload dari laporan, mis. "2026-12-13 11:08" (boleh kosong). */
     val uploadTime: String = "",
+    val description: String = "",
+    val thumbnailUrl: String = "",
 ) {
     /**
      * Estimasi payout konten.com untuk jumlah views tertentu.
@@ -73,6 +75,7 @@ data class ChannelRow(
 data class PayoutStatus(
     val bisaDicairkan: Long,
     val sedangDiproses: Long?,
+    val bulanIni: Long? = null,
 )
 
 data class ClipData(
@@ -84,6 +87,8 @@ data class ClipData(
     /** Null bila data payout belum ada — kartu disembunyikan, bukan Rp0 palsu. */
     val payout: PayoutStatus? = null,
     val databaseBelumSiap: Boolean = false,
+    /** Target per user dari API/database; null = tabel belum ada. */
+    val targetsJson: String? = null,
 ) {
     fun ytViewsOf(row: ReportRow): Long? = row.videoId?.let { ytViews[it] }
     /** Total view YouTube realtime video yang sudah di-submit (Approved + Pending). */
@@ -173,6 +178,8 @@ object Api {
                     payAtMin = parseMoney(o.optString("pay_at_min")),
                     payAtFull = parseMoney(o.optString("pay_at_full")),
                     uploadTime = o.optString("upload_time"),
+                    description = o.optString("description"),
+                    thumbnailUrl = o.optString("thumbnail_url"),
                 ))
             }
         }
@@ -196,10 +203,12 @@ object Api {
         }
         val payoutObj = root.optJSONObject("payout")
         val payout = payoutObj?.optString("bisa_dicairkan")?.toLongOrNull()?.let {
-            PayoutStatus(it, payoutObj.optString("sedang_diproses").toLongOrNull())
+            PayoutStatus(it, payoutObj.optString("sedang_diproses").toLongOrNull(),
+                payoutObj.optString("bulan_ini").toLongOrNull())
         }
         return ClipData(reports, channels, System.currentTimeMillis(), ytViews, payout,
-            root.optBoolean("database_belum_siap", false))
+            root.optBoolean("database_belum_siap", false),
+            if (root.isNull("targets")) null else root.optJSONArray("targets")?.toString())
     }
 
 /** Kirim hasil scraping sesi user ke /api/ingest. Balas pesan server. */
@@ -222,6 +231,23 @@ object Api {
         }
         check(code in 200..299) { "API HTTP $code" }
         return "Sinkron berhasil: ${root?.optInt("saved", 0) ?: 0} laporan tersimpan."
+    }
+
+    /** Simpan target per user lewat API (database di server). */
+    fun saveTargets(arr: org.json.JSONArray) {
+        if (token.isBlank()) return
+        val conn = URL(BuildConfig.API_URL.trimEnd('/') + "/api/targets")
+            .openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 15_000; conn.readTimeout = 15_000
+        conn.doOutput = true
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.outputStream.use {
+            it.write(org.json.JSONObject().put("targets", arr).toString().toByteArray())
+        }
+        conn.responseCode
+        conn.disconnect()
     }
 
     /** Pantau video belum submit via URL; server ambil judul/channel/views YT. */
@@ -293,6 +319,19 @@ fun formatCount(value: Long?): String {
         value >= 1_000 -> String.format(idLocale, "%.1f rb", value / 1_000.0)
         else -> value.toString()
     }
+}
+
+/** Nama campaign pendek buat legenda grafik (rapi, tidak kepanjangan). */
+fun shortCampaign(campaign: String): String = when {
+    campaign.contains("Teh Pucuk", true) -> "Teh Pucuk"
+    campaign.contains("Karomah", true) -> "Karomah Insani"
+    campaign.contains("Miranda", true) -> "Miranda"
+    campaign.contains("Secret Clean", true) -> "Secret Clean"
+    campaign.contains("King Cello", true) -> "King Cello"
+    campaign.contains("Milkow", true) -> "Milkow"
+    campaign.contains("Nada", true) -> "Nada Doaku"
+    else -> campaign.substringBefore("|").substringBefore("—").substringBefore("-")
+        .trim().take(24).ifBlank { campaign.take(24) }
 }
 
 /** Emoji + warna kategori per campaign, gaya iSpend (emoji di lingkaran pastel). */
