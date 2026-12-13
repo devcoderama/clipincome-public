@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -171,6 +172,9 @@ private val CategoryColors = listOf(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Tema fullscreen edge-to-edge: latar/wallpaper memenuhi layar,
+        // konten memakai inset aman dari Scaffold.
+        enableEdgeToEdge()
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
@@ -188,6 +192,51 @@ class MainActivity : ComponentActivity() {
                 ) {
                     ClipIncomeApp()
                 }
+            }
+        }
+    }
+}
+
+/** Decode gambar wallpaper dengan downsample (maks ~1440px) anti-OOM. */
+fun decodeWallpaper(bytes: ByteArray): android.graphics.Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sample = 1
+    while (bounds.outWidth / sample > 1440 || bounds.outHeight / sample > 2560) sample *= 2
+    return BitmapFactory.decodeByteArray(
+        bytes, 0, bytes.size,
+        BitmapFactory.Options().apply { inSampleSize = sample },
+    )
+}
+
+val Platforms = listOf(
+    Triple("konten.com", "https://konten.com/clipper-analytic", "Analitik + pendapatan konten.com"),
+    Triple("Whop", "https://whop.com", "Campaign Whop (The Clip Ship)"),
+    Triple("Ternak Klip", "https://app.ternakklip.com", "Campaign Ternak Klip"),
+)
+
+/** WebView platform dengan sesi cookie persisten (tidak pernah di-clear). */
+fun makePlatformWebView(context: android.content.Context): android.webkit.WebView {
+    val wv = android.webkit.WebView(context)
+    return wv.apply {
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.setSupportMultipleWindows(true)
+        android.webkit.CookieManager.getInstance().apply {
+            setAcceptCookie(true)
+            setAcceptThirdPartyCookies(wv, true)
+        }
+        webChromeClient = object : android.webkit.WebChromeClient() {
+            override fun onCreateWindow(
+                view: android.webkit.WebView?, isDialog: Boolean,
+                isUserGesture: Boolean, resultMsg: android.os.Message?,
+            ): Boolean {
+                // Popup OAuth dibuka di WebView yang sama.
+                val transport = resultMsg?.obj as?
+                    android.webkit.WebView.WebViewTransport ?: return false
+                transport.webView = wv
+                resultMsg.sendToTarget()
+                return true
             }
         }
     }
@@ -231,22 +280,27 @@ fun ClipIncomeApp() {
         }
         val file = java.io.File(context.filesDir, "wallpaper.jpg")
         if (file.exists()) {
-            wallpaperBitmap = BitmapFactory.decodeFile(file.absolutePath)
+            wallpaperBitmap = runCatching { decodeWallpaper(file.readBytes()) }.getOrNull()
         }
     }
     var data by remember { mutableStateOf<ClipData?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
-    // Gerbang token (perintah Rams): belum ada token tersimpan -> langsung
-    // halaman simpan token; sudah ada -> langsung Beranda.
+    // Gerbang token (perintah Rams): token divalidasi ke API saat aplikasi
+    // dibuka dan saat disimpan. Belum ada token / token salah (401) ->
+    // aplikasi dikunci di halaman simpan token, tab lain tidak ditampilkan.
+    // Token benar -> masuk Beranda.
     val hasToken = remember {
         !context.getSharedPreferences("clipincome", android.content.Context.MODE_PRIVATE)
             .getString("api_token", "").isNullOrBlank()
     }
-    var tab by remember { mutableIntStateOf(if (hasToken) 0 else 4) }
+    // null = belum terverifikasi, true = token benar, false = terkunci.
+    var tokenValid by remember { mutableStateOf<Boolean?>(if (hasToken) null else false) }
+    var tokenError by remember { mutableStateOf<String?>(null) }
+    var tab by remember { mutableIntStateOf(0) }
     var selectedChannel by remember { mutableStateOf<String?>(null) }
     // Sub-halaman di dalam tab Lainnya: null = menu, "target", "pengaturan", "akun".
-    var lainnyaPage by remember { mutableStateOf<String?>(if (hasToken) null else "pengaturan") }
+    var lainnyaPage by remember { mutableStateOf<String?>(null) }
 
     fun load() {
         loading = true
@@ -254,21 +308,150 @@ fun ClipIncomeApp() {
         Thread {
             try {
                 Api.token = context.getSharedPreferences("clipincome", android.content.Context.MODE_PRIVATE).getString("api_token", "") ?: ""
+                if (Api.token.isBlank()) throw TokenInvalidException()
                 val fetched = Api.fetch()
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     data = fetched
                     loading = false
+                    if (tokenValid != true) {
+                        // Baru lolos validasi: masuk Beranda.
+                        tab = 0
+                        selectedChannel = null
+                        lainnyaPage = null
+                    }
+                    tokenValid = true
+                    tokenError = null
+                }
+            } catch (e: TokenInvalidException) {
+                val blank = Api.token.isBlank()
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    loading = false
+                    data = null
+                    tokenValid = false
+                    // Token kosong = belum diisi, bukan "salah".
+                    tokenError = if (blank) null else "Token akses salah"
                 }
             } catch (e: Exception) {
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     error = e.message ?: "Gagal memuat data"
                     loading = false
+                    // Gagal jaringan/server bukan token salah: bila token
+                    // belum pernah terverifikasi, tetap di halaman token
+                    // dengan pesan gagal + tombol coba lagi.
+                    if (tokenValid == null) {
+                        tokenValid = false
+                        tokenError = "Gagal memeriksa token: ${e.message ?: "tidak ada koneksi"}"
+                    }
                 }
             }
         }.start()
     }
 
     LaunchedEffect(Unit) { load() }
+
+    // ---- Mesin sinkron platform (konten.com / Whop / Ternak Klip) ----
+    // WebView per platform dipakai bersama login + sinkron tersembunyi;
+    // sesi cookie persisten di storage aplikasi (bertahan sesudah update,
+    // signer sama; tidak pernah clear cookie/cache).
+    val prefs = remember {
+        context.getSharedPreferences("clipincome", android.content.Context.MODE_PRIVATE)
+    }
+    val webViews = remember { mutableMapOf<String, android.webkit.WebView>() }
+    var syncing by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var syncStatus by remember { mutableStateOf<String?>(null) }
+    var connectedTick by remember { mutableIntStateOf(0) }
+
+    fun finishSync(name: String, msg: String, ok: Boolean) {
+        syncing = syncing - name
+        syncStatus = msg
+        if (ok) load()
+    }
+
+    fun syncPlatform(name: String) {
+        if (name in syncing) return
+        val url = Platforms.first { it.first == name }.second
+        syncing = syncing + name
+        syncStatus = "Menyinkronkan $name…"
+        // WebView tersembunyi dirender di overlay 1dp (lihat bawah);
+        // polling scrape sampai kartu terbaca / login wall / timeout 30 dtk.
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        val deadline = System.currentTimeMillis() + 30_000
+        fun poll() {
+            val wv = webViews[name]
+            if (wv == null || name !in syncing) return
+            wv.evaluateJavascript("($SCRAPE_JS)('$name')") { raw ->
+                val result = runCatching { buildIngestPayload(name, raw ?: "null") }.getOrNull()
+                when {
+                    result != null && result.loginWall -> {
+                        prefs.edit().putBoolean("connected_$name", false).apply()
+                        connectedTick++
+                        finishSync(name,
+                            "Sesi $name kedaluwarsa. Login lagi di Akun Campaign.", false)
+                    }
+                    result != null && (result.videoCount > 0 || result.payoutText != null) -> {
+                        Thread {
+                            val msg = runCatching {
+                                Api.token = prefs.getString("api_token", "") ?: ""
+                                Api.ingest(result.payload)
+                                "Sinkron $name berhasil: ${result.videoCount} video" +
+                                    (result.payoutText?.let { " • $it" } ?: "")
+                            }.getOrElse { "Sinkron $name gagal: ${it.message}" }
+                            handler.post { finishSync(name, msg, !msg.contains("gagal")) }
+                        }.start()
+                    }
+                    System.currentTimeMillis() > deadline -> finishSync(name,
+                        "Sinkron $name gagal: halaman analitik tidak terbaca " +
+                            "(0 video). Coba Buka $name sekali, lalu Sinkron lagi.", false)
+                    else -> handler.postDelayed({ poll() }, 2_000)
+                }
+            }
+        }
+        handler.postDelayed({
+            val wv = webViews[name]
+            if (wv == null) {
+                finishSync(name, "Sinkron $name gagal: WebView tidak siap.", false)
+            } else {
+                wv.loadUrl(url)
+                handler.postDelayed({ poll() }, 3_000)
+            }
+        }, 300)
+    }
+
+    fun syncAllConnected() {
+        val connected = Platforms.map { it.first }
+            .filter { prefs.getBoolean("connected_$it", false) }
+        if (connected.isEmpty()) {
+            syncStatus = "Belum ada platform tersambung. Sambungkan di Lainnya → Akun Campaign."
+            load()
+            return
+        }
+        connected.forEach { syncPlatform(it) }
+        load()
+    }
+
+    // Auto-sinkron saat aplikasi dibuka (platform sudah tersambung).
+    var autoSyncDone by remember { mutableStateOf(false) }
+    LaunchedEffect(tokenValid) {
+        if (tokenValid == true && !autoSyncDone) {
+            autoSyncDone = true
+            Platforms.map { it.first }
+                .filter { prefs.getBoolean("connected_$it", false) }
+                .forEach { syncPlatform(it) }
+        }
+    }
+
+    // Edge-to-edge: bar sistem transparan mengikuti tema/wallpaper,
+    // ikon bar terang/gelap sesuai tema.
+    val view = androidx.compose.ui.platform.LocalView.current
+    androidx.compose.runtime.SideEffect {
+        val window = (view.context as? android.app.Activity)?.window ?: return@SideEffect
+        window.statusBarColor = android.graphics.Color.TRANSPARENT
+        window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        androidx.core.view.WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = !currentPalette.dark
+            isAppearanceLightNavigationBars = !currentPalette.dark
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(currentPalette.bg)) {
         if (useWallpaper && wallpaperBitmap != null) {
@@ -319,8 +502,15 @@ fun ClipIncomeApp() {
                     }
                 },
                 actions = {
-                    IconButton(onClick = { load() }) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Muat ulang")
+                    // Ikon refresh = sinkron semua platform tersambung
+                    // (scrape analitik sesi tersimpan) + muat ulang API.
+                    IconButton(onClick = { syncAllConnected() }) {
+                        if (syncing.isNotEmpty() || loading) {
+                            CircularProgressIndicator(
+                                Modifier.size(22.dp), color = Blue, strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Filled.Refresh, contentDescription = "Sinkron + muat ulang")
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -414,7 +604,10 @@ fun ClipIncomeApp() {
                     val d = data ?: ClipData(emptyList(), emptyList(), 0L)
                     when (lainnyaPage) {
                         "target" -> TargetScreen(d)
-                        "akun" -> AkunScreen { load() }
+                        "akun" -> AkunScreen(webViews, syncing, syncStatus, connectedTick, { syncPlatform(it) }) { name ->
+                            connectedTick++
+                            syncPlatform(name)
+                        }
                         "pengaturan" -> SettingsScreen(d, loading, error, data != null) { load() }
                         else -> LainnyaScreen { lainnyaPage = it }
                     }
@@ -456,7 +649,10 @@ fun ClipIncomeApp() {
                         tab == 2 -> ChannelsScreen(d) { selectedChannel = it }
                         tab == 3 -> BelumSubmitScreen(d) { load() }
                         lainnyaPage == "target" -> TargetScreen(d)
-                        lainnyaPage == "akun" -> AkunScreen { load() }
+                        lainnyaPage == "akun" -> AkunScreen(webViews, syncing, syncStatus, connectedTick, { syncPlatform(it) }) { name ->
+                            connectedTick++
+                            syncPlatform(name)
+                        }
                         lainnyaPage == "pengaturan" -> SettingsScreen(d, loading, error, data != null) { load() }
                         else -> LainnyaScreen { lainnyaPage = it }
                     }
@@ -464,6 +660,99 @@ fun ClipIncomeApp() {
             }
         }
     }
+        // WebView sinkron tersembunyi 1dp: halaman analitik dimuat memakai
+        // sesi tersimpan di belakang UI, lalu di-scrape parser.
+        syncing.forEach { name ->
+            AndroidView(
+                factory = { ctx ->
+                    val wv = webViews[name] ?: makePlatformWebView(ctx)
+                        .also { webViews[name] = it }
+                    (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                    wv
+                },
+                modifier = Modifier.size(1.dp).align(Alignment.BottomStart),
+            )
+        }
+        // Indikator sinkron kecil, tidak mengganggu UI.
+        if (syncing.isNotEmpty() || syncStatus != null) {
+            Row(
+                Modifier.align(Alignment.BottomCenter)
+                    .padding(bottom = 84.dp, start = 16.dp, end = 16.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(CardWhite)
+                    .clickable { if (syncing.isEmpty()) syncStatus = null }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (syncing.isNotEmpty()) {
+                    CircularProgressIndicator(
+                        Modifier.size(16.dp), color = Blue, strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(syncStatus ?: "", fontSize = 13.sp, color = Ink)
+            }
+        }
+        // Gerbang token menutupi seluruh aplikasi (termasuk tab bawah)
+        // sampai token terverifikasi benar oleh API.
+        if (tokenValid != true) {
+            TokenGateScreen(
+                checking = tokenValid == null || loading,
+                message = tokenError,
+                onSave = { load() },
+            )
+        }
+    }
+}
+
+/** Halaman simpan token akses — satu-satunya layar bila token belum benar. */
+@Composable
+private fun TokenGateScreen(checking: Boolean, message: String?, onSave: () -> Unit) {
+    val context = LocalContext.current
+    val prefs = remember {
+        context.getSharedPreferences("clipincome", android.content.Context.MODE_PRIVATE)
+    }
+    var tokenText by remember { mutableStateOf(prefs.getString("api_token", "") ?: "") }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Bg)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("ClipIncome", fontWeight = FontWeight.Bold, fontSize = 26.sp, color = Ink)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Masukkan token akses kamu untuk memakai aplikasi ini.",
+                color = Muted, fontSize = 14.sp,
+            )
+            Spacer(Modifier.height(20.dp))
+            WhiteCard {
+                OutlinedTextField(
+                    value = tokenText,
+                    onValueChange = { tokenText = it },
+                    label = { Text("Token akses") },
+                    singleLine = true,
+                    isError = message == "Token akses salah",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (message != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(message, color = Color(0xFFD32F2F), fontSize = 13.sp)
+                }
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    enabled = !checking && tokenText.isNotBlank(),
+                    onClick = {
+                        prefs.edit().putString("api_token", tokenText.trim()).apply()
+                        onSave()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (checking) "Memeriksa token…" else "Simpan token")
+                }
+            }
+        }
     }
 }
 
@@ -1099,11 +1388,20 @@ private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
             OutlinedTextField(minText, { minText = it }, label = { Text("Ambang min CPM (views)") },
                 singleLine = true, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(10.dp))
-            Button(onClick = {
+            Button(
+                enabled = urlText.isNotBlank(),
+                onClick = {
+                val ctx = context
                 Thread {
+                    Api.token = ctx.getSharedPreferences("clipincome",
+                        android.content.Context.MODE_PRIVATE)
+                        .getString("api_token", "") ?: ""
                     runCatching { Api.track(urlText.trim(), campaignText.trim(), minText.toIntOrNull() ?: 1000) }
                         .onSuccess {
-                            android.os.Handler(android.os.Looper.getMainLooper()).post { onRefresh() }
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                trackMsg = "Video dipantau, muncul di daftar Belum Submit."
+                                onRefresh()
+                            }
                         }
                         .onFailure { e ->
                             android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -1358,7 +1656,7 @@ private fun SettingsScreen(
                 if (bytes != null) {
                     val file = java.io.File(context.filesDir, "wallpaper.jpg")
                     file.writeBytes(bytes)
-                    wallpaperBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    wallpaperBitmap = decodeWallpaper(bytes)
                     useWallpaper = true
                     prefs.edit().putBoolean("use_wallpaper", true).apply()
                 }
@@ -1457,14 +1755,6 @@ private fun SettingsScreen(
             }
             SectionTitle("Data")
             WhiteCard {
-                Text("Sumber data", fontWeight = FontWeight.SemiBold)
-                Text(
-                    "Data dari API ClipIncome (Vercel) + database Supabase khusus " +
-                        "ClipIncome publik, terpisah per user. Isi token akses kamu, " +
-                        "lalu muat ulang. Login konten.com/Whop/Ternak pakai akunmu sendiri.",
-                    color = Muted, fontSize = 13.sp,
-                )
-                Spacer(Modifier.height(12.dp))
                 var tokenText by remember {
                     mutableStateOf(prefs.getString("api_token", "") ?: "")
                 }
@@ -1901,28 +2191,30 @@ private fun isLoginSuccess(platform: String, url: String?): Boolean {
 }
 
 @Composable
-private fun AkunScreen(onSynced: () -> Unit) {
+private fun AkunScreen(
+    webViews: MutableMap<String, android.webkit.WebView>,
+    syncing: Set<String>,
+    syncStatus: String?,
+    connectedTick: Int,
+    onSync: (String) -> Unit,
+    onConnected: (String) -> Unit,
+) {
     val context = LocalContext.current
     val prefs = remember {
         context.getSharedPreferences("clipincome", android.content.Context.MODE_PRIVATE)
     }
     var platform by remember { mutableStateOf<String?>(null) }
+    // Auto-close HANYA alur login pertama (belum tersambung -> berhasil).
+    // Sudah tersambung + klik Buka: WebView tetap terbuka sampai ditutup user.
+    var autoCloseOnLogin by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
-    var syncing by remember { mutableStateOf(false) }
-    var connectedTick by remember { mutableIntStateOf(0) }
-    val webViews = remember { mutableMapOf<String, android.webkit.WebView>() }
-    val platforms = listOf(
-        Triple("konten.com", "https://konten.com/clipper-analytic", "Analitik + pendapatan konten.com"),
-        Triple("Whop", "https://whop.com", "Campaign Whop (The Clip Ship)"),
-        Triple("Ternak Klip", "https://app.ternakklip.com", "Campaign Ternak Klip"),
-    )
 
     fun markConnected(name: String) {
         prefs.edit().putBoolean("connected_$name", true).apply()
         android.webkit.CookieManager.getInstance().flush()
-        connectedTick++
-        status = "$name tersambung ✓ Sesi tersimpan di HP ini, tinggal tekan Sinkron."
+        status = "$name tersambung \u2713 Langsung sinkron otomatis\u2026"
         platform = null
+        onConnected(name)
     }
 
     Column(
@@ -1933,97 +2225,51 @@ private fun AkunScreen(onSynced: () -> Unit) {
         Text(
             "Login pakai akunmu sendiri di dalam aplikasi. Login dibuka " +
                 "layar penuh seperti tab baru; sesudah login berhasil kamu " +
-                "otomatis kembali ke sini. Sesi tersimpan di HP ini, tidak " +
-                "dikirim ke server. Tombol Sinkron membaca halaman analitik " +
-                "dari sesi itu lalu mengirim ringkasannya ke server ClipIncome.",
+                "otomatis kembali ke sini dan data langsung sinkron sendiri. " +
+                "Sesi tersimpan di HP ini (bertahan sesudah aplikasi update), " +
+                "tidak dikirim ke server. Tombol Sinkron membaca halaman " +
+                "analitik dari sesi itu lalu mengirim ringkasannya ke server.",
             color = Muted, fontSize = 13.sp,
         )
         Spacer(Modifier.height(12.dp))
-        platforms.forEach { (name, url, desc) ->
+        Platforms.forEach { (name, url, desc) ->
             val connected = remember(connectedTick) { prefs.getBoolean("connected_$name", false) }
             WhiteCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(name, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    if (connected) Text("Tersambung ✓", color = Green, fontSize = 13.sp,
+                    if (connected) Text("Tersambung \u2713", color = Green, fontSize = 13.sp,
                         fontWeight = FontWeight.Bold)
                 }
                 Text(desc, color = Muted, fontSize = 13.sp)
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = { platform = name }) {
+                    Button(onClick = {
+                        autoCloseOnLogin = !connected
+                        platform = name
+                    }) {
                         Text(if (connected) "Buka" else "Login / Buka")
                     }
                     OutlinedButton(
-                        enabled = !syncing,
-                        onClick = {
-                            val wv = webViews[name]
-                            if (wv == null) {
-                                status = "Buka dulu $name dan login, baru tekan Sinkron."
-                            } else {
-                                syncing = true
-                                status = "Membaca halaman $name…"
-                                wv.evaluateJavascript(
-                                    "(function(){return JSON.stringify({text:document.body?document.body.innerText:'',links:Array.from(document.querySelectorAll('a')).map(a=>a.href).filter(h=>/youtube|youtu.be/.test(h)).slice(0,50)});})()"
-                                ) { raw ->
-                                    Thread {
-                                        val msg: String = runCatching {
-                                            val inner = org.json.JSONObject(
-                                                org.json.JSONArray("[$raw]").getString(0)
-                                            )
-                                            val text = inner.optString("text")
-                                            fun money(label: String): Long? =
-                                                Regex(label + "[^0-9]{0,40}([0-9][0-9.]*)")
-                                                    .find(text)?.groupValues?.get(1)
-                                                    ?.replace(".", "")?.toLongOrNull()
-                                            val payload = org.json.JSONObject()
-                                                .put("platform", name)
-                                            money("Bisa Dicairkan")?.let { bisa ->
-                                                payload.put("payout", org.json.JSONObject()
-                                                    .put("bisa_dicairkan", bisa)
-                                                    .put("sedang_diproses", money("Sedang Diproses") ?: 0L))
-                                            }
-                                            val links = inner.optJSONArray("links")
-                                            val reports = org.json.JSONArray()
-                                            if (links != null) {
-                                                for (i in 0 until links.length()) {
-                                                    val link = links.optString(i)
-                                                    val vid = Regex("(?:shorts/|watch\\?v=|youtu\\.be/)([A-Za-z0-9_-]{6,})")
-                                                        .find(link)?.groupValues?.get(1) ?: continue
-                                                    reports.put(org.json.JSONObject()
-                                                        .put("platform", name)
-                                                        .put("video_url", link)
-                                                        .put("video_id", vid)
-                                                        .put("status", "Pending"))
-                                                }
-                                            }
-                                            payload.put("reports", reports)
-                                            Api.token = prefs.getString("api_token", "") ?: ""
-                                            Api.ingest(payload)
-                                        }.getOrElse { "Sinkron gagal: ${it.message}" }
-                                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                            status = msg
-                                            syncing = false
-                                            onSynced()
-                                        }
-                                    }.start()
-                                }
-                            }
-                        },
-                    ) { Text(if (syncing) "Menyinkronkan…" else "Sinkron") }
+                        enabled = name !in syncing,
+                        onClick = { onSync(name) },
+                    ) {
+                        Text(if (name in syncing) "Menyinkronkan\u2026" else "Sinkron")
+                    }
                 }
             }
             Spacer(Modifier.height(12.dp))
         }
-        status?.let {
+        (status ?: syncStatus)?.let {
             WhiteCard { Text(it, fontSize = 13.sp) }
             Spacer(Modifier.height(12.dp))
         }
         Spacer(Modifier.height(16.dp))
     }
 
-    // WebView login layar penuh seperti tab aplikasi baru, tetap di
-    // aplikasi yang sama. Login berhasil -> otomatis kembali ke sini.
-    val open = platforms.firstOrNull { it.first == platform }
+    // WebView layar penuh seperti tab aplikasi baru, tetap di aplikasi
+    // yang sama. Login pertama berhasil -> otomatis kembali + sinkron.
+    // Klik Buka saat sudah tersambung -> tetap terbuka sampai ditutup user.
+    val open = Platforms.firstOrNull { it.first == platform }
     if (open != null) {
         val (name, url, _) = open
         Dialog(
@@ -2044,50 +2290,40 @@ private fun AkunScreen(onSynced: () -> Unit) {
                     }
                     Column(Modifier.weight(1f)) {
                         Text(name, fontWeight = FontWeight.Bold)
-                        Text("Login di sini, sesudah berhasil otomatis kembali",
-                            color = Muted, fontSize = 12.sp)
+                        Text(
+                            if (autoCloseOnLogin)
+                                "Login di sini, sesudah berhasil otomatis kembali"
+                            else "Halaman $name",
+                            color = Muted, fontSize = 12.sp,
+                        )
                     }
                     TextButton(onClick = { platform = null }) { Text("Tutup") }
                 }
                 AndroidView(
                     factory = { ctx ->
-                        val wv = webViews[name] ?: android.webkit.WebView(ctx).also { webViews[name] = it }
+                        val wv = webViews[name] ?: makePlatformWebView(ctx)
+                            .also { webViews[name] = it }
                         (wv.parent as? android.view.ViewGroup)?.removeView(wv)
                         wv.apply {
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.setSupportMultipleWindows(true)
-                            android.webkit.CookieManager.getInstance().apply {
-                                setAcceptCookie(true)
-                                setAcceptThirdPartyCookies(wv, true)
-                            }
-                            webChromeClient = object : android.webkit.WebChromeClient() {
-                                override fun onCreateWindow(
-                                    view: android.webkit.WebView?, isDialog: Boolean,
-                                    isUserGesture: Boolean, resultMsg: android.os.Message?,
-                                ): Boolean {
-                                    // Popup OAuth dibuka di WebView yang sama.
-                                    val transport = resultMsg?.obj as?
-                                        android.webkit.WebView.WebViewTransport ?: return false
-                                    transport.webView = wv
-                                    resultMsg.sendToTarget()
-                                    return true
-                                }
-                            }
                             webViewClient = object : android.webkit.WebViewClient() {
                                 private fun check(u: String?) {
-                                    if (isLoginSuccess(name, u)) {
+                                    if (autoCloseOnLogin && isLoginSuccess(name, u)) {
                                         android.os.Handler(android.os.Looper.getMainLooper())
-                                            .postDelayed({ if (platform == name) markConnected(name) }, 700)
+                                            .postDelayed({
+                                                if (platform == name) markConnected(name)
+                                            }, 700)
                                     }
                                 }
-                                override fun onPageFinished(view: android.webkit.WebView?, u: String?) {
+                                override fun onPageFinished(
+                                    view: android.webkit.WebView?, u: String?,
+                                ) {
                                     super.onPageFinished(view, u)
                                     android.webkit.CookieManager.getInstance().flush()
                                     check(u)
                                 }
                                 override fun doUpdateVisitedHistory(
-                                    view: android.webkit.WebView?, u: String?, isReload: Boolean,
+                                    view: android.webkit.WebView?, u: String?,
+                                    isReload: Boolean,
                                 ) {
                                     super.doUpdateVisitedHistory(view, u, isReload)
                                     check(u)

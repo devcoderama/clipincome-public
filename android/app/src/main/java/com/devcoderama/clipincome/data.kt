@@ -127,6 +127,9 @@ data class ClipData(
             .sumOf { (it.views ?: 0).toLong() }
 }
 
+/** Token akses ditolak API (HTTP 401) — aplikasi dikunci di halaman token. */
+class TokenInvalidException : Exception("Token akses salah")
+
 object Api {
     /** Token akses user (diisi dari Pengaturan, disimpan lokal di HP). */
     var token: String = ""
@@ -144,6 +147,7 @@ object Api {
         val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.readText().orEmpty()
         conn.disconnect()
+        if (code == 401) throw TokenInvalidException()
         check(code in 200..299) { "API HTTP $code" }
         val root = org.json.JSONObject(body)
         val reportsJson = root.optJSONArray("reports") ?: JSONArray()
