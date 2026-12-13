@@ -1,6 +1,6 @@
 # ClipIncome Public
 
-Aplikasi Android pemantau pendapatan clipping (konten.com / Whop / Ternak Klip)
+Aplikasi Android pemantau pendapatan clipping (konten.com / Ternak Klip)
 untuk 3 user. UI sama seperti ClipIncome pribadi: Beranda, Grafik, Channel,
 Submit, Lainnya (Target + Pengaturan).
 
@@ -23,7 +23,7 @@ Submit, Lainnya (Target + Pengaturan).
    aplikasi terkunci di halaman itu. Token benar = langsung masuk Beranda.
    Token tiap user berbeda dan data tiap user terpisah.
 3. **Login platform clipping** — tab **Lainnya → Akun Campaign**, tekan
-   **Login / Buka** pada konten.com / Whop / Ternak Klip. Login dibuka
+   **Login / Buka** pada konten.com / Ternak Klip. Login dibuka
    layar penuh seperti tab baru di dalam aplikasi; sesudah login berhasil
    kamu otomatis kembali ke Akun Campaign dengan status **Tersambung ✓**.
    Login memakai **akunmu sendiri**, sesi tersimpan di HP dan bertahan

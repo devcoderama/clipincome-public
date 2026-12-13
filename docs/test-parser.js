@@ -35,6 +35,15 @@ ${cards.map(c => `<div><a href="https://youtube.com/shorts/${c[0]}"><img></a>
 <div>${c[4]}</div>${c[5] ? `<div>${c[5]}</div>` : ''}</div>`).join('\n')}
 </body></html>`;
 
+
+// Varian B: kartu TANPA anchor video (thumbnail ytimg + data-video-id +
+// status Indonesia) — bentuk DOM nyata yang mungkin, penyebab 0 kartu.
+const variantB = `<html><body><div>${cards.map(c => `
+<div class="card"><img src="https://i.ytimg.com/vi/${c[0]}/hqdefault.jpg">
+<div>${c[1]}</div><div>${c[2]}</div><div>${c[3]} views</div>
+<div>${c[4] === 'Approved' ? 'Disetujui' : 'Menunggu Review'}</div>
+${c[5] ? `<div>Estimasi ${c[5]}</div>` : ''}</div>`).join('')}</div></body></html>`;
+
 const whopHtml = `<html><body><div>Balance $12.34</div>
 <div><a href="https://youtube.com/shorts/abc123XYZ09">v</a>
 <div>Mumford &amp; Sons</div><div>@ClipRushClips-f7y</div>
@@ -72,6 +81,15 @@ const ternakHtml = `<html><body><div>Saldo Rp0</div>
   check('payout proses=500866', out.payout && out.payout.sedang_diproses === 500866);
   check('campaign terbaca', out.reports.every(r => r.campaign));
   check('channel terbaca', out.reports.every(r => r.channel && r.channel.startsWith('@')));
+
+
+  await page.setContent(variantB);
+  const b = JSON.parse(await page.evaluate(`(${js})('konten.com')`));
+  check('varianB kartu=15', b.reports.length === 15, 'dapat ' + b.reports.length);
+  check('varianB approved=10', b.reports.filter(r => r.status === 'Approved').length === 10);
+  const btotal = b.reports.reduce((s2, r) => s2 + (r.est_payout || 0), 0);
+  check('varianB total payout=732919', btotal === 732919, 'dapat ' + btotal);
+  check('varianB debug ada', !!(b.debug && b.debug.text_length > 0), JSON.stringify(b.debug));
 
   await page.setContent(whopHtml);
   const w = JSON.parse(await page.evaluate(`(${js})('Whop')`));

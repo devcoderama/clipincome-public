@@ -16,8 +16,8 @@ android {
         applicationId = "com.devcoderama.clipincomepublic"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "0.1.4"
+        versionCode = 6
+        versionName = "0.1.5"
         buildConfigField("String", "API_URL", "\"$apiUrl\"")
     }
 
@@ -67,4 +67,5 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.webkit:webkit:1.11.0")
 }

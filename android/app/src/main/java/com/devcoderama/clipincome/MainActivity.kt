@@ -211,7 +211,6 @@ fun decodeWallpaper(bytes: ByteArray): android.graphics.Bitmap? {
 
 val Platforms = listOf(
     Triple("konten.com", "https://konten.com/clipper-analytic", "Analitik + pendapatan konten.com"),
-    Triple("Whop", "https://whop.com", "Campaign Whop (The Clip Ship)"),
     Triple("Ternak Klip", "https://app.ternakklip.com", "Campaign Ternak Klip"),
 )
 
@@ -219,9 +218,33 @@ val Platforms = listOf(
 fun makePlatformWebView(context: android.content.Context): android.webkit.WebView {
     val wv = android.webkit.WebView(context)
     return wv.apply {
+        setBackgroundColor(android.graphics.Color.WHITE)
+        setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.setSupportMultipleWindows(true)
+        // Viewport mobile nyata: tanpa ini SPA bisa render layout desktop
+        // ter-zoom-out / kartu lazy tidak pernah masuk viewport.
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.textZoom = 100
+        settings.setSupportZoom(true)
+        settings.builtInZoomControls = false
+        settings.displayZoomControls = false
+        // Matikan force-dark: halaman tampil apa adanya, tidak gelap/blur
+        // karena darkening otomatis WebView.
+        runCatching {
+            if (androidx.webkit.WebViewFeature.isFeatureSupported(
+                    androidx.webkit.WebViewFeature.FORCE_DARK)) {
+                androidx.webkit.WebSettingsCompat.setForceDark(
+                    settings, androidx.webkit.WebSettingsCompat.FORCE_DARK_OFF)
+            }
+            if (androidx.webkit.WebViewFeature.isFeatureSupported(
+                    androidx.webkit.WebViewFeature.ALGORITHMIC_DARKENING)) {
+                androidx.webkit.WebSettingsCompat.setAlgorithmicDarkeningAllowed(
+                    settings, false)
+            }
+        }
         android.webkit.CookieManager.getInstance().apply {
             setAcceptCookie(true)
             setAcceptThirdPartyCookies(wv, true)
@@ -349,7 +372,7 @@ fun ClipIncomeApp() {
 
     LaunchedEffect(Unit) { load() }
 
-    // ---- Mesin sinkron platform (konten.com / Whop / Ternak Klip) ----
+    // ---- Mesin sinkron platform (konten.com / Ternak Klip) ----
     // WebView per platform dipakai bersama login + sinkron tersembunyi;
     // sesi cookie persisten di storage aplikasi (bertahan sesudah update,
     // signer sama; tidak pernah clear cookie/cache).
@@ -358,50 +381,157 @@ fun ClipIncomeApp() {
     }
     val webViews = remember { mutableMapOf<String, android.webkit.WebView>() }
     var syncing by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var syncQueue by remember { mutableStateOf<List<String>>(emptyList()) }
     var syncStatus by remember { mutableStateOf<String?>(null) }
     var connectedTick by remember { mutableIntStateOf(0) }
+    // Referensi maju: finishSync (antrean) memanggil syncPlatform yang
+    // didefinisikan sesudahnya.
+    var startSync: (String) -> Unit = {}
 
     fun finishSync(name: String, msg: String, ok: Boolean) {
         syncing = syncing - name
         syncStatus = msg
         if (ok) load()
+        // Antrean: satu platform sekali jalan supaya WebView sinkron
+        // selalu ukuran layar nyata (tidak bertumpuk/rebutan parent).
+        val next = syncQueue.firstOrNull()
+        if (next != null) {
+            syncQueue = syncQueue.drop(1)
+            startSync(next)
+        }
     }
 
     fun syncPlatform(name: String) {
-        if (name in syncing) return
+        if (name in syncing || name in syncQueue) return
+        if (syncing.isNotEmpty()) {
+            syncQueue = syncQueue + name
+            return
+        }
         val url = Platforms.first { it.first == name }.second
         syncing = syncing + name
         syncStatus = "Menyinkronkan $name…"
-        // WebView tersembunyi dirender di overlay 1dp (lihat bawah);
-        // polling scrape sampai kartu terbaca / login wall / timeout 30 dtk.
+        // WebView sinkron ukuran layar nyata di belakang overlay loading
+        // (lihat bawah) — BUKAN 1dp: SPA + IntersectionObserver butuh
+        // viewport sungguhan supaya kartu lazy ter-render.
+        // Polling scrape + scroll bertahap maks 45 detik.
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
-        val deadline = System.currentTimeMillis() + 30_000
+        var deadline = System.currentTimeMillis() + 45_000
+        var payoutPhase = false
+        var apiPhase = name == "konten.com" || name == "Ternak Klip"
+        var apiStarted = false
+        var analyticResult: ScrapeResult? = null
+        var lastDebug = "belum ada hasil scrape"
+        fun ingestAndFinish(result: ScrapeResult) {
+            Thread {
+                val msg = runCatching {
+                    Api.token = prefs.getString("api_token", "") ?: ""
+                    Api.ingest(result.payload)
+                    "Sinkron $name berhasil: ${result.videoCount} video" +
+                        (result.payoutText?.let { " • $it" } ?: "")
+                }.getOrElse { "Sinkron $name gagal: ${it.message}" }
+                handler.post { finishSync(name, msg, !msg.contains("gagal")) }
+            }.start()
+        }
         fun poll() {
             val wv = webViews[name]
             if (wv == null || name !in syncing) return
+            // Jalur utama konten.com: API langsung pakai token sesi
+            // WebView (cepat, tanpa baca halaman). Gagal/401 -> fallback
+            // scraping halaman di bawah.
+            if (apiPhase) {
+                if (!apiStarted) {
+                    apiStarted = true
+                    wv.evaluateJavascript(if (name == "Ternak Klip") TERNAK_API_JS else KONTEN_API_JS, null)
+                    handler.postDelayed({ poll() }, 2_000)
+                    return
+                }
+                wv.evaluateJavascript("window.__clipApiResult") { raw ->
+                    val apiResult = if (raw != null && raw != "null") {
+                        runCatching { buildApiPayload(name, raw) }.getOrNull()
+                    } else null
+                    when {
+                        apiResult != null && apiResult.videoCount > 0 &&
+                            name != "konten.com" -> ingestAndFinish(apiResult)
+                        apiResult != null && apiResult.videoCount > 0 -> {
+                            // Video dari API; payout tetap dari halaman
+                            // earnings (fase berikutnya).
+                            payoutPhase = true
+                            analyticResult = apiResult
+                            deadline = System.currentTimeMillis() + 15_000
+                            syncStatus = "Menyinkronkan $name… mengambil payout…"
+                            wv.loadUrl("https://konten.com/clipper-earnings")
+                            handler.postDelayed({ poll() }, 3_000)
+                        }
+                        raw != null && raw != "null" -> {
+                            // API menjawab tapi gagal/kosong: fallback scrape.
+                            apiPhase = false
+                            lastDebug = "API gagal, fallback scraping halaman"
+                            wv.loadUrl(url)
+                            handler.postDelayed({ poll() }, 4_000)
+                        }
+                        System.currentTimeMillis() > deadline -> {
+                            apiPhase = false
+                            deadline = System.currentTimeMillis() + 45_000
+                            wv.loadUrl(url)
+                            handler.postDelayed({ poll() }, 4_000)
+                        }
+                        else -> handler.postDelayed({ poll() }, 2_000)
+                    }
+                }
+                return
+            }
+            // Scroll bertahap memicu lazy-load kartu di bawah fold.
+            wv.evaluateJavascript(
+                "window.scrollBy(0, Math.floor(window.innerHeight*0.8));'ok'", null)
             wv.evaluateJavascript("($SCRAPE_JS)('$name')") { raw ->
                 val result = runCatching { buildIngestPayload(name, raw ?: "null") }.getOrNull()
+                if (result != null) lastDebug = result.debugText
                 when {
-                    result != null && result.loginWall -> {
+                    result != null && result.loginWall && !payoutPhase -> {
                         prefs.edit().putBoolean("connected_$name", false).apply()
                         connectedTick++
                         finishSync(name,
                             "Sesi $name kedaluwarsa. Login lagi di Akun Campaign.", false)
                     }
-                    result != null && (result.videoCount > 0 || result.payoutText != null) -> {
-                        Thread {
-                            val msg = runCatching {
-                                Api.token = prefs.getString("api_token", "") ?: ""
-                                Api.ingest(result.payload)
-                                "Sinkron $name berhasil: ${result.videoCount} video" +
-                                    (result.payoutText?.let { " • $it" } ?: "")
-                            }.getOrElse { "Sinkron $name gagal: ${it.message}" }
-                            handler.post { finishSync(name, msg, !msg.contains("gagal")) }
-                        }.start()
+                    payoutPhase && result != null && result.payoutText != null -> {
+                        // Gabung payout dari clipper-earnings ke payload analitik.
+                        val base = analyticResult!!
+                        result.payload.optJSONObject("payout")?.let {
+                            base.payload.put("payout", it)
+                        }
+                        ingestAndFinish(ScrapeResult(
+                            base.payload, base.videoCount, result.payoutText,
+                            false, base.debugText))
                     }
-                    System.currentTimeMillis() > deadline -> finishSync(name,
-                        "Sinkron $name gagal: halaman analitik tidak terbaca " +
-                            "(0 video). Coba Buka $name sekali, lalu Sinkron lagi.", false)
+                    !payoutPhase && result != null &&
+                        (result.videoCount > 0 || result.payoutText != null) -> {
+                        // konten.com: payout (Bisa Dicairkan) ada di halaman
+                        // earnings, bukan analitik. Ambil sekalian.
+                        if (name == "konten.com" && result.videoCount > 0 &&
+                            result.payload.optJSONObject("payout") == null) {
+                            payoutPhase = true
+                            analyticResult = result
+                            deadline = System.currentTimeMillis() + 15_000
+                            syncStatus = "Menyinkronkan $name… mengambil payout…"
+                            wv.loadUrl("https://konten.com/clipper-earnings")
+                            handler.postDelayed({ poll() }, 3_000)
+                        } else {
+                            ingestAndFinish(result)
+                        }
+                    }
+                    System.currentTimeMillis() > deadline -> {
+                        val base = analyticResult
+                        if (payoutPhase && base != null) {
+                            // Payout gagal diambil bukan alasan menggagalkan
+                            // sinkron video yang sudah terbaca.
+                            ingestAndFinish(base)
+                        } else {
+                            finishSync(name,
+                                "Sinkron $name gagal: halaman analitik tidak " +
+                                    "terbaca (0 video). $lastDebug. " +
+                                    "Coba Buka $name sekali, lalu Sinkron lagi.", false)
+                        }
+                    }
                     else -> handler.postDelayed({ poll() }, 2_000)
                 }
             }
@@ -411,11 +541,14 @@ fun ClipIncomeApp() {
             if (wv == null) {
                 finishSync(name, "Sinkron $name gagal: WebView tidak siap.", false)
             } else {
+                wv.onResume()
                 wv.loadUrl(url)
-                handler.postDelayed({ poll() }, 3_000)
+                handler.postDelayed({ poll() }, 4_000)
             }
         }, 300)
     }
+
+    startSync = { syncPlatform(it) }
 
     fun syncAllConnected() {
         val connected = Platforms.map { it.first }
@@ -660,8 +793,10 @@ fun ClipIncomeApp() {
             }
         }
     }
-        // WebView sinkron tersembunyi 1dp: halaman analitik dimuat memakai
-        // sesi tersimpan di belakang UI, lalu di-scrape parser.
+        // WebView sinkron UKURAN LAYAR NYATA di belakang overlay loading
+        // buram: SPA butuh viewport sungguhan untuk me-render kartu lazy
+        // (1dp terbukti 0 kartu di HP Rams v0.1.4). User melihat layar
+        // loading, halaman analitik ter-render penuh di belakangnya.
         syncing.forEach { name ->
             AndroidView(
                 factory = { ctx ->
@@ -670,8 +805,23 @@ fun ClipIncomeApp() {
                     (wv.parent as? android.view.ViewGroup)?.removeView(wv)
                     wv
                 },
-                modifier = Modifier.size(1.dp).align(Alignment.BottomStart),
+                modifier = Modifier.fillMaxSize(),
             )
+            Column(
+                Modifier.fillMaxSize().background(Bg).padding(24.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                CircularProgressIndicator(color = Blue)
+                Spacer(Modifier.height(16.dp))
+                Text("Menyinkronkan $name…", fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Membaca halaman analitik dari sesi tersimpan. " +
+                        "Jangan tutup aplikasi.",
+                    color = Muted, fontSize = 13.sp,
+                )
+            }
         }
         // Indikator sinkron kecil, tidak mengganggu UI.
         if (syncing.isNotEmpty() || syncStatus != null) {
@@ -1431,7 +1581,7 @@ private fun LainnyaScreen(onOpen: (String) -> Unit) {
         SectionTitle("Lainnya")
         listOf(
             Triple("target", "Target", "Target tabungan & progresnya"),
-            Triple("akun", "Akun Campaign", "Sambungkan akun konten.com, Whop, Ternak Klip"),
+            Triple("akun", "Akun Campaign", "Sambungkan akun konten.com + Ternak Klip"),
             Triple("pengaturan", "Pengaturan", "Tema, wallpaper, dan data aplikasi"),
         ).forEach { (page, title, subtitle) ->
             Card(
@@ -1820,7 +1970,7 @@ private fun SettingsScreen(
             WhiteCard {
                 Text("ClipIncome ${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Catatan penghasilan clipping konten.com + Whop + Ternak Klip. " +
+                    "Catatan penghasilan clipping konten.com + Ternak Klip. " +
                         "Tampilan mengikuti referensi iSpend; data dari API ClipIncome.",
                     color = Muted, fontSize = 13.sp,
                 )
@@ -2165,8 +2315,7 @@ private fun TargetFormScreen(
 
 // Deteksi login berhasil dari URL akhir WebView. Halaman OAuth perantara
 // (Google/Apple) bukan sukses. Aturan konservatif per platform; pola
-// Whop/Ternak Klip hasil riset karyawan Bansos, belum terverifikasi ke
-// halaman login nyata selain pola umum dashboard.
+// Ternak Klip pola umum dashboard.
 private fun isLoginSuccess(platform: String, url: String?): Boolean {
     if (url.isNullOrBlank()) return false
     val u = url.lowercase()
@@ -2180,9 +2329,6 @@ private fun isLoginSuccess(platform: String, url: String?): Boolean {
     return when (platform) {
         "konten.com" -> host.endsWith("konten.com") &&
             (path.startsWith("/clipper-") || path.startsWith("/dashboard"))
-        "Whop" -> (host == "whop.com" || host == "www.whop.com" || host == "app.whop.com") &&
-            listOf("/home", "/dashboard", "/joined", "/library", "/settings", "/membership", "/@")
-                .any { path.startsWith(it) }
         "Ternak Klip" -> host == "app.ternakklip.com" &&
             (path == "/" || listOf("/dashboard", "/campaign", "/connected", "/earning", "/profile", "/home")
                 .any { path.startsWith(it) })
@@ -2243,10 +2389,16 @@ private fun AkunScreen(
                 Text(desc, color = Muted, fontSize = 13.sp)
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = {
-                        autoCloseOnLogin = !connected
-                        platform = name
-                    }) {
+                    // Buka dikunci saat sinkron: WebView yang sama tidak
+                    // boleh direbut Dialog + overlay sinkron bersamaan
+                    // (penyebab halaman gelap/blur + scrape 0 kartu).
+                    Button(
+                        enabled = name !in syncing,
+                        onClick = {
+                            autoCloseOnLogin = !connected
+                            platform = name
+                        },
+                    ) {
                         Text(if (connected) "Buka" else "Login / Buka")
                     }
                     OutlinedButton(
