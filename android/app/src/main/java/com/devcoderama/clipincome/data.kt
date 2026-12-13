@@ -83,6 +83,7 @@ data class ClipData(
     val ytViews: Map<String, Long> = emptyMap(),
     /** Null bila data payout belum ada — kartu disembunyikan, bukan Rp0 palsu. */
     val payout: PayoutStatus? = null,
+    val databaseBelumSiap: Boolean = false,
 ) {
     fun ytViewsOf(row: ReportRow): Long? = row.videoId?.let { ytViews[it] }
     /** Total view YouTube realtime video yang sudah di-submit (Approved + Pending). */
@@ -193,7 +194,30 @@ object Api {
         val payout = payoutObj?.optString("bisa_dicairkan")?.toLongOrNull()?.let {
             PayoutStatus(it, payoutObj.optString("sedang_diproses").toLongOrNull())
         }
-        return ClipData(reports, channels, System.currentTimeMillis(), ytViews, payout)
+        return ClipData(reports, channels, System.currentTimeMillis(), ytViews, payout,
+            root.optBoolean("database_belum_siap", false))
+    }
+
+/** Kirim hasil scraping sesi user ke /api/ingest. Balas pesan server. */
+    fun ingest(payload: org.json.JSONObject): String {
+        val conn = URL(BuildConfig.API_URL.trimEnd('/') + "/api/ingest")
+            .openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 20_000; conn.readTimeout = 30_000
+        conn.doOutput = true
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.outputStream.use { it.write(payload.toString().toByteArray()) }
+        val code = conn.responseCode
+        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+            ?.bufferedReader()?.readText().orEmpty()
+        conn.disconnect()
+        val root = runCatching { org.json.JSONObject(body) }.getOrNull()
+        if (root?.optBoolean("database_belum_siap") == true) {
+            return root.optString("error", "Database belum siap.")
+        }
+        check(code in 200..299) { "API HTTP $code" }
+        return "Sinkron berhasil: ${root?.optInt("saved", 0) ?: 0} laporan tersimpan."
     }
 
     /** Pantau video belum submit via URL; server ambil judul/channel/views YT. */
@@ -279,4 +303,5 @@ fun campaignEmoji(campaign: String): String = when {
     campaign.contains("Ella", true) -> "🎤"
     campaign.contains("Mumford", true) -> "🪕"
     else -> "🎬"
+
 }

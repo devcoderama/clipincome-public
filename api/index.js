@@ -34,6 +34,12 @@ async function sb(path, opts = {}) {
   return { status: r.status, json, text };
 }
 function send(res, code, obj) { res.status(code).json(obj); }
+function dbReady() {
+  const u = process.env.SUPABASE_URL || '';
+  return /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/.test(u) &&
+    (process.env.SUPABASE_ANON_KEY || '').length > 20;
+}
+const DB_BELUM_SIAP = 'Database belum siap: project Supabase khusus ClipIncome publik belum dibuat/dikonfigurasi.';
 
 module.exports = async (req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -44,12 +50,21 @@ module.exports = async (req, res) => {
 
   try {
     if (route === 'data' && req.method === 'GET') {
+      if (!dbReady()) return send(res, 200, {
+        user, reports: [], channels: [], payout: null, ytViews: {},
+        database_belum_siap: true, pesan: DB_BELUM_SIAP,
+        fetchedAt: new Date().toISOString(),
+      });
       const [reports, channels, payout] = await Promise.all([
         sb(`/rest/v1/pub_reports?user_id=eq.${user}&order=report_date.desc&limit=1000`),
         sb(`/rest/v1/pub_channels?user_id=eq.${user}`),
         sb(`/rest/v1/pub_payout?user_id=eq.${user}`),
       ]);
-      if (reports.status >= 400) return send(res, 502, { error: 'database belum siap', detail: reports.text.slice(0, 200) });
+      if (reports.status >= 400) return send(res, 200, {
+        user, reports: [], channels: [], payout: null, ytViews: {},
+        database_belum_siap: true, pesan: DB_BELUM_SIAP,
+        fetchedAt: new Date().toISOString(),
+      });
       // Views realtime YouTube untuk video user ini (key hanya di server).
       const ids = [...new Set((reports.json || []).map(r => r.video_id).filter(Boolean))].slice(0, 50);
       let ytViews = {};
@@ -66,6 +81,7 @@ module.exports = async (req, res) => {
       });
     }
     if (route === 'ingest' && req.method === 'POST') {
+      if (!dbReady()) return send(res, 200, { ok: false, saved: 0, database_belum_siap: true, error: DB_BELUM_SIAP });
       // Hasil scraping sesi user di aplikasi (konten.com/whop/ternak).
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
       const rows = (body.reports || []).slice(0, 200).map(r => ({ ...r, user_id: user }));
@@ -73,7 +89,7 @@ module.exports = async (req, res) => {
       if (rows.length) {
         const r = await sb('/rest/v1/pub_reports?on_conflict=user_id,video_id',
           { method: 'POST', body: JSON.stringify(rows) });
-        if (r.status >= 400) return send(res, 502, { error: 'gagal simpan laporan', detail: r.text.slice(0, 200) });
+        if (r.status >= 400) return send(res, 200, { ok: false, saved: 0, database_belum_siap: true, error: DB_BELUM_SIAP });
         saved = rows.length;
       }
       if (body.payout) {
@@ -107,9 +123,10 @@ module.exports = async (req, res) => {
         upload_time: item.snippet.publishedAt,
         report_date: String(item.snippet.publishedAt).slice(0, 10),
       };
+      if (!dbReady()) return send(res, 200, { ok: false, database_belum_siap: true, error: DB_BELUM_SIAP, video: row });
       const r = await sb('/rest/v1/pub_reports?on_conflict=user_id,video_id',
         { method: 'POST', body: JSON.stringify([row]) });
-      if (r.status >= 400) return send(res, 502, { error: 'gagal simpan', detail: r.text.slice(0, 200) });
+      if (r.status >= 400) return send(res, 200, { ok: false, database_belum_siap: true, error: DB_BELUM_SIAP, video: row });
       return send(res, 200, { ok: true, video: row });
     }
     return send(res, 404, { error: 'route tidak ada' });

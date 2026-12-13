@@ -37,6 +37,8 @@ import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.HourglassEmpty
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -232,10 +234,16 @@ fun ClipIncomeApp() {
     var data by remember { mutableStateOf<ClipData?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
-    var tab by remember { mutableIntStateOf(0) }
+    // Gerbang token (perintah Rams): belum ada token tersimpan -> langsung
+    // halaman simpan token; sudah ada -> langsung Beranda.
+    val hasToken = remember {
+        !context.getSharedPreferences("clipincome", android.content.Context.MODE_PRIVATE)
+            .getString("api_token", "").isNullOrBlank()
+    }
+    var tab by remember { mutableIntStateOf(if (hasToken) 0 else 4) }
     var selectedChannel by remember { mutableStateOf<String?>(null) }
-    // Sub-halaman di dalam tab Lainnya: null = menu, "target", "pengaturan".
-    var lainnyaPage by remember { mutableStateOf<String?>(null) }
+    // Sub-halaman di dalam tab Lainnya: null = menu, "target", "pengaturan", "akun".
+    var lainnyaPage by remember { mutableStateOf<String?>(if (hasToken) null else "pengaturan") }
 
     fun load() {
         loading = true
@@ -290,6 +298,7 @@ fun ClipIncomeApp() {
                             tab == 3 -> "Belum Submit"
                             lainnyaPage == "target" -> "Target"
                             lainnyaPage == "pengaturan" -> "Pengaturan"
+                            lainnyaPage == "akun" -> "Akun Campaign"
                             else -> "Lainnya"
                         },
                         fontWeight = FontWeight.Bold,
@@ -402,7 +411,8 @@ fun ClipIncomeApp() {
                     val d = data ?: ClipData(emptyList(), emptyList(), 0L)
                     when (lainnyaPage) {
                         "target" -> TargetScreen(d)
-                        "pengaturan" -> SettingsScreen(d) { load() }
+                        "akun" -> AkunScreen { load() }
+                        "pengaturan" -> SettingsScreen(d, loading, error, data != null) { load() }
                         else -> LainnyaScreen { lainnyaPage = it }
                     }
                 }
@@ -443,7 +453,8 @@ fun ClipIncomeApp() {
                         tab == 2 -> ChannelsScreen(d) { selectedChannel = it }
                         tab == 3 -> BelumSubmitScreen(d) { load() }
                         lainnyaPage == "target" -> TargetScreen(d)
-                        lainnyaPage == "pengaturan" -> SettingsScreen(d) { load() }
+                        lainnyaPage == "akun" -> AkunScreen { load() }
+                        lainnyaPage == "pengaturan" -> SettingsScreen(d, loading, error, data != null) { load() }
                         else -> LainnyaScreen { lainnyaPage = it }
                     }
                 }
@@ -602,6 +613,18 @@ private fun HomeScreen(data: ClipData) {
             Text(greeting, color = Muted, fontSize = 14.sp)
             Text("Penghasilan clipping", fontWeight = FontWeight.Bold, fontSize = 22.sp)
             Spacer(Modifier.height(14.dp))
+            if (data.databaseBelumSiap) {
+                WhiteCard {
+                    Text("Database belum siap", fontWeight = FontWeight.Bold)
+                    Text(
+                        "Server sudah jalan, tapi database Supabase khusus " +
+                            "ClipIncome publik belum dibuat, jadi data masih kosong. " +
+                            "Login akun campaign tetap bisa di Lainnya → Akun Campaign.",
+                        color = Muted, fontSize = 13.sp,
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+            }
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = Blue),
@@ -1107,6 +1130,7 @@ private fun LainnyaScreen(onOpen: (String) -> Unit) {
         SectionTitle("Lainnya")
         listOf(
             Triple("target", "Target", "Target tabungan & progresnya"),
+            Triple("akun", "Akun Campaign", "Sambungkan akun konten.com, Whop, Ternak Klip"),
             Triple("pengaturan", "Pengaturan", "Tema, wallpaper, dan data aplikasi"),
         ).forEach { (page, title, subtitle) ->
             Card(
@@ -1129,8 +1153,11 @@ private fun LainnyaScreen(onOpen: (String) -> Unit) {
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            if (page == "target") Icons.Filled.Star
-                            else Icons.Filled.Settings,
+                            when (page) {
+                                "target" -> Icons.Filled.Star
+                                "akun" -> Icons.Filled.Person
+                                else -> Icons.Filled.Settings
+                            },
                             contentDescription = null,
                             tint = Blue,
                         )
@@ -1308,7 +1335,13 @@ private fun ChannelDetailScreen(data: ClipData, channelName: String) {
 }
 
 @Composable
-private fun SettingsScreen(data: ClipData, onRefresh: () -> Unit) {
+private fun SettingsScreen(
+    data: ClipData,
+    loadLoading: Boolean,
+    loadError: String?,
+    hasData: Boolean,
+    onRefresh: () -> Unit,
+) {
     val context = LocalContext.current
     val prefs = remember {
         context.getSharedPreferences("clipincome", android.content.Context.MODE_PRIVATE)
@@ -1440,10 +1473,44 @@ private fun SettingsScreen(data: ClipData, onRefresh: () -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(8.dp))
-                Button(onClick = {
-                    prefs.edit().putString("api_token", tokenText.trim()).apply()
-                    onRefresh()
-                }) { Text("Simpan token + muat ulang") }
+                var tokenSaved by remember { mutableStateOf(false) }
+                Button(
+                    enabled = !loadLoading && tokenText.isNotBlank(),
+                    onClick = {
+                        prefs.edit().putString("api_token", tokenText.trim()).apply()
+                        tokenSaved = true
+                        android.widget.Toast.makeText(
+                            context, "Token tersimpan, memuat data…",
+                            android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                        onRefresh()
+                    },
+                ) {
+                    Text(if (loadLoading) "Memuat data…" else "Simpan token + muat ulang")
+                }
+                // Status muat WAJIB tampil di sini: tanpa ini klik tombol
+                // tampak tidak berfungsi saat API gagal (mis. database
+                // belum siap), karena layar error hanya ada di tab lain.
+                when {
+                    loadLoading -> {
+                        Spacer(Modifier.height(8.dp))
+                        Text("Memuat data dari server…", color = Muted, fontSize = 13.sp)
+                    }
+                    loadError != null -> {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Token tersimpan, tapi data gagal dimuat: $loadError",
+                            color = Color(0xFFD32F2F), fontSize = 13.sp,
+                        )
+                    }
+                    tokenSaved && hasData -> {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Token tersimpan, data berhasil dimuat.",
+                            color = Color(0xFF2E7D32), fontSize = 13.sp,
+                        )
+                    }
+                }
                 Spacer(Modifier.height(12.dp))
                 Text(
                     "${data.reports.size} baris laporan • ${data.channels.size} channel",
@@ -1802,3 +1869,127 @@ private fun TargetFormScreen(
         Spacer(Modifier.height(24.dp))
     }
 }
+
+@Composable
+private fun AkunScreen(onSynced: () -> Unit) {
+    val context = LocalContext.current
+    var platform by remember { mutableStateOf<String?>(null) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var syncing by remember { mutableStateOf(false) }
+    val webViews = remember { mutableMapOf<String, android.webkit.WebView>() }
+    val platforms = listOf(
+        Triple("konten.com", "https://konten.com/clipper-analytic", "Analitik + pendapatan konten.com"),
+        Triple("Whop", "https://whop.com", "Campaign Whop (The Clip Ship)"),
+        Triple("Ternak Klip", "https://app.ternakklip.com", "Campaign Ternak Klip"),
+    )
+    Column(
+        Modifier.fillMaxSize().padding(horizontal = 18.dp)
+            .verticalScroll(rememberScrollState())
+    ) {
+        SectionTitle("Sambungkan akun")
+        Text(
+            "Login pakai akunmu sendiri di dalam aplikasi. Sesi tersimpan " +
+                "di HP ini, tidak dikirim ke server. Tombol Sinkron membaca " +
+                "halaman analitik dari sesi itu lalu mengirim ringkasannya " +
+                "ke server ClipIncome.",
+            color = Muted, fontSize = 13.sp,
+        )
+        Spacer(Modifier.height(12.dp))
+        platforms.forEach { (name, url, desc) ->
+            WhiteCard {
+                Text(name, fontWeight = FontWeight.Bold)
+                Text(desc, color = Muted, fontSize = 13.sp)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { platform = if (platform == name) null else name }) {
+                        Text(if (platform == name) "Tutup" else "Login / Buka")
+                    }
+                    OutlinedButton(
+                        enabled = !syncing,
+                        onClick = {
+                            val wv = webViews[name]
+                            if (wv == null) {
+                                status = "Buka dulu $name dan login, baru tekan Sinkron."
+                            } else {
+                                syncing = true
+                                status = "Membaca halaman $name…"
+                                wv.evaluateJavascript(
+                                    "(function(){return JSON.stringify({text:document.body?document.body.innerText:'',links:Array.from(document.querySelectorAll('a')).map(a=>a.href).filter(h=>/youtube|youtu.be/.test(h)).slice(0,50)});})()"
+                                ) { raw ->
+                                    Thread {
+                                        val msg: String = runCatching {
+                                            val inner = org.json.JSONObject(
+                                                org.json.JSONArray("[$raw]").getString(0)
+                                            )
+                                            val text = inner.optString("text")
+                                            fun money(label: String): Long? =
+                                                Regex(label + "[^0-9]{0,40}([0-9][0-9.]*)")
+                                                    .find(text)?.groupValues?.get(1)
+                                                    ?.replace(".", "")?.toLongOrNull()
+                                            val payload = org.json.JSONObject()
+                                                .put("platform", name)
+                                            money("Bisa Dicairkan")?.let { bisa ->
+                                                payload.put("payout", org.json.JSONObject()
+                                                    .put("bisa_dicairkan", bisa)
+                                                    .put("sedang_diproses", money("Sedang Diproses") ?: 0L))
+                                            }
+                                            val links = inner.optJSONArray("links")
+                                            val reports = org.json.JSONArray()
+                                            if (links != null) {
+                                                for (i in 0 until links.length()) {
+                                                    val link = links.optString(i)
+                                                    val vid = Regex("(?:shorts/|watch\\?v=|youtu\\.be/)([A-Za-z0-9_-]{6,})")
+                                                        .find(link)?.groupValues?.get(1) ?: continue
+                                                    reports.put(org.json.JSONObject()
+                                                        .put("platform", name)
+                                                        .put("video_url", link)
+                                                        .put("video_id", vid)
+                                                        .put("status", "Pending"))
+                                                }
+                                            }
+                                            payload.put("reports", reports)
+                                            Api.token = context.getSharedPreferences(
+                                                "clipincome", android.content.Context.MODE_PRIVATE
+                                            ).getString("api_token", "") ?: ""
+                                            Api.ingest(payload)
+                                        }.getOrElse { "Sinkron gagal: ${it.message}" }
+                                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                            status = msg
+                                            syncing = false
+                                            onSynced()
+                                        }
+                                    }.start()
+                                }
+                            }
+                        },
+                    ) { Text(if (syncing) "Menyinkronkan…" else "Sinkron") }
+                }
+                if (platform == name) {
+                    Spacer(Modifier.height(12.dp))
+                    AndroidView(
+                        factory = { ctx ->
+                            android.webkit.WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                android.webkit.CookieManager.getInstance()
+                                    .setAcceptThirdPartyCookies(this, true)
+                                webViewClient = android.webkit.WebViewClient()
+                                webViews[name] = this
+                                loadUrl(url)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(520.dp)
+                            .clip(RoundedCornerShape(14.dp)),
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+        status?.let {
+            WhiteCard { Text(it, fontSize = 13.sp) }
+            Spacer(Modifier.height(12.dp))
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
