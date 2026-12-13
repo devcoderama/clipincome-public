@@ -12,3 +12,4 @@ hasil scraping dikirim ke endpoint `POST /api/ingest`.
 
 Env Vercel wajib: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `YOUTUBE_API_KEY`,
 `USER_TOKENS=user1:token1,user2:token2,user3:token3`.
+
