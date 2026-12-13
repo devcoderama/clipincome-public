@@ -7,3 +7,4 @@ local.properties
 build/
 .gradle/
 .tokens.local
+push-to-github.py

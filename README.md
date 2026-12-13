@@ -1,15 +1,55 @@
 # ClipIncome Public
 
 Aplikasi Android pemantau pendapatan clipping (konten.com / Whop / Ternak Klip)
-untuk 3 user, UI sama seperti ClipIncome pribadi.
+untuk 3 user. UI sama seperti ClipIncome pribadi: Beranda, Grafik, Channel,
+Submit, Lainnya (Target + Pengaturan).
 
-Arsitektur: Android (Kotlin Compose) -> API Vercel (serverless, folder `api/`)
--> Supabase (tabel `pub_*`, lihat `supabase/001_pub_tables.sql`).
-YouTube views diambil server-side; API key hanya di environment variable Vercel.
-Tiap user punya token akses sendiri; data terpisah per user.
-Login platform clipping memakai akun masing-masing user di aplikasi;
-hasil scraping dikirim ke endpoint `POST /api/ingest`.
+| Beranda | Grafik | Channel | Submit | Lainnya |
+|---|---|---|---|---|
+| ![Beranda](screenshots/beranda.png) | ![Grafik](screenshots/grafik.png) | ![Channel](screenshots/channel.png) | ![Submit](screenshots/submit.png) | ![Lainnya](screenshots/lainnya.png) |
 
-Env Vercel wajib: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `YOUTUBE_API_KEY`,
-`USER_TOKENS=user1:token1,user2:token2,user3:token3`.
+> Screenshot di atas memakai data contoh.
 
+## Cara pakai
+
+1. **Install APK** — unduh `ClipIncomePublic-v0.1.0.apk` dari operator,
+   izinkan install dari sumber tidak dikenal bila diminta Android.
+2. **Isi token akses** — buka tab **Lainnya → Pengaturan**, tempel token akses
+   yang diberikan operator, tekan **Simpan token + muat ulang**.
+   Token tiap user berbeda dan data tiap user terpisah.
+3. **Login platform clipping** — login konten.com / Whop / Ternak Klip memakai
+   **akunmu sendiri**. Data analitik (video yang sudah di-submit, status,
+   estimasi payout, bisa dicairkan) diambil dari sesimu dan dikirim ke API.
+   Refresh dibatasi: manual, maksimal tiap 2 jam, supaya akun aman.
+4. **Refresh data** — tombol **Muat ulang data** di Pengaturan.
+   Views YouTube realtime diambil server, bukan dari HP.
+5. **Tambah video belum submit via URL** — tab **Submit**, isi form
+   **Pantau video via URL**: tempel URL YouTube, nama campaign, dan ambang
+   min CPM (views), lalu tekan **Pantau**. Judul, channel, dan views diambil
+   otomatis. Video yang belum submit hanya masuk dari URL manual ini;
+   daftar dari analitik campaign hanya berisi video yang sudah di-submit.
+   Bila video manual itu nanti muncul di analitik (sudah di-submit), data
+   disambungkan berdasarkan video ID — tidak dobel.
+6. **Baca progress ambang** — di tab Submit, tiap video menampilkan views
+   realtime dan persen ambang: **≥80% = early submit**, **≥100% = siap submit**.
+7. **Target** — tab **Lainnya → Target**: tambah/edit/hapus target tabungan
+   (nama, nominal, deadline, gambar sendiri), progress mengikuti pendapatan.
+8. **Tema & wallpaper** — tab **Lainnya → Pengaturan**: pilih tema warna dan
+   pasang wallpaper dari galeri.
+
+Angka di aplikasi berlabel sumber (analitik platform vs views YouTube
+realtime). **Proyeksi pendapatan bukan uang tunai** — uang yang benar-benar
+bisa ditarik adalah angka "Bisa dicairkan" dari platform.
+
+## Arsitektur
+
+Android (Kotlin Compose, folder `android/`) → API Vercel (serverless, folder
+`api/`) → Supabase project khusus ClipIncome publik (tabel `pub_*`, skema di
+`supabase/001_pub_tables.sql`).
+
+- YouTube API key hanya di environment variable Vercel, tidak di APK/repo.
+- Key database hanya di environment variable Vercel.
+- Env Vercel wajib: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `YOUTUBE_API_KEY`,
+  `USER_TOKENS=user1:token1,user2:token2,user3:token3`.
+- Endpoint: `GET /api/health`, `GET /api/data`, `POST /api/ingest`,
+  `POST /api/track` (header `Authorization: Bearer <token user>`).
