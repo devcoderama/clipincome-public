@@ -19,7 +19,9 @@ function auth(req) {
   return users()[crypto.createHash('sha256').update(token).digest('hex')] || null;
 }
 async function sb(path, opts = {}) {
-  const r = await fetch(process.env.SUPABASE_URL + path, {
+  let r;
+  try {
+    r = await fetch(process.env.SUPABASE_URL + path, {
     ...opts,
     headers: {
       apikey: process.env.SUPABASE_ANON_KEY,
@@ -27,8 +29,11 @@ async function sb(path, opts = {}) {
       'Content-Type': 'application/json',
       Prefer: 'resolution=merge-duplicates,return=representation',
       ...(opts.headers || {}),
-    },
-  });
+      },
+    });
+  } catch (e) {
+    return { status: 503, json: null, text: 'database tidak terjangkau' };
+  }
   const text = await r.text();
   let json = null; try { json = JSON.parse(text); } catch {}
   return { status: r.status, json, text };
