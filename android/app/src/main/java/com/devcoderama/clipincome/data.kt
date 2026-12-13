@@ -195,6 +195,23 @@ object Api {
         }
         return ClipData(reports, channels, System.currentTimeMillis(), ytViews, payout)
     }
+
+    /** Pantau video belum submit via URL; server ambil judul/channel/views YT. */
+    fun track(url: String, campaign: String, minCpm: Int) {
+        val conn = URL(BuildConfig.API_URL.trimEnd('/') + "/api/track")
+            .openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 20_000; conn.readTimeout = 30_000
+        conn.doOutput = true
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        conn.setRequestProperty("Content-Type", "application/json")
+        val payload = org.json.JSONObject()
+            .put("url", url).put("campaign", campaign).put("minCpm", minCpm)
+        conn.outputStream.use { it.write(payload.toString().toByteArray()) }
+        val code = conn.responseCode
+        conn.disconnect()
+        check(code in 200..299) { "Gagal pantau video (HTTP $code)" }
+    }
 }
 
 /** "20840", "Rp20.840", "20.840" -> 20840. Kosong/bukan angka -> null. */

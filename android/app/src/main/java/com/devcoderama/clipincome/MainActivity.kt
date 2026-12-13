@@ -425,7 +425,7 @@ fun ClipIncomeApp() {
                         tab == 0 -> HomeScreen(d)
                         tab == 1 -> ChartsScreen(d)
                         tab == 2 -> ChannelsScreen(d) { selectedChannel = it }
-                        tab == 3 -> BelumSubmitScreen(d)
+                        tab == 3 -> BelumSubmitScreen(d) { load() }
                         lainnyaPage == "target" -> TargetScreen(d)
                         lainnyaPage == "pengaturan" -> SettingsScreen(d) { load() }
                         else -> LainnyaScreen { lainnyaPage = it }
@@ -914,7 +914,7 @@ private fun ChartsScreen(data: ClipData) {
 }
 
 @Composable
-private fun BelumSubmitScreen(data: ClipData) {
+private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
     val context = LocalContext.current
     val rows = data.belumSubmit
     LazyColumn(Modifier.padding(horizontal = 18.dp)) {
@@ -926,6 +926,41 @@ private fun BelumSubmitScreen(data: ClipData) {
                 fontSize = 13.sp,
                 modifier = Modifier.padding(bottom = 12.dp),
             )
+            WhiteCard {
+                var urlText by remember { mutableStateOf("") }
+                var campaignText by remember { mutableStateOf("") }
+                var minText by remember { mutableStateOf("1000") }
+                var trackMsg by remember { mutableStateOf<String?>(null) }
+                Text("Pantau video via URL", fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(urlText, { urlText = it }, label = { Text("URL YouTube") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(campaignText, { campaignText = it }, label = { Text("Campaign") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(minText, { minText = it }, label = { Text("Ambang min CPM (views)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = {
+                    Thread {
+                        runCatching { Api.track(urlText.trim(), campaignText.trim(), minText.toIntOrNull() ?: 1000) }
+                            .onSuccess {
+                                android.os.Handler(android.os.Looper.getMainLooper()).post { onRefresh() }
+                            }
+                            .onFailure { e ->
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    trackMsg = e.message
+                                }
+                            }
+                    }.start()
+                }) { Text("Pantau") }
+                trackMsg?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, color = Muted, fontSize = 13.sp)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
         }
         if (rows.isEmpty()) {
             item {
@@ -1010,6 +1045,7 @@ private fun BelumSubmitScreen(data: ClipData) {
                             when {
                                 ambang == null -> row.status
                                 siap -> "Siap submit ✓"
+                                ambang != null && views >= ambang * 0.8 -> "Early submit ≥80% ✓"
                                 else -> "ambang ${formatCount(ambang.toLong())}"
                             },
                             color = if (siap) Green else Muted,

@@ -71,7 +71,7 @@ module.exports = async (req, res) => {
       const rows = (body.reports || []).slice(0, 200).map(r => ({ ...r, user_id: user }));
       let saved = 0;
       if (rows.length) {
-        const r = await sb('/rest/v1/pub_reports?on_conflict=user_id,platform,video_url',
+        const r = await sb('/rest/v1/pub_reports?on_conflict=user_id,video_id',
           { method: 'POST', body: JSON.stringify(rows) });
         if (r.status >= 400) return send(res, 502, { error: 'gagal simpan laporan', detail: r.text.slice(0, 200) });
         saved = rows.length;
@@ -85,6 +85,32 @@ module.exports = async (req, res) => {
           { method: 'POST', body: JSON.stringify(body.channels.map(c => ({ ...c, user_id: user }))) });
       }
       return send(res, 200, { ok: true, saved });
+    }
+    if (route === 'track' && req.method === 'POST') {
+      // Pantau video belum submit via URL manual.
+      const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+      const m = String(body.url || '').match(/(?:shorts\/|watch\?v=|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+      if (!m) return send(res, 400, { error: 'URL YouTube tidak valid' });
+      const videoId = m[1];
+      const yt = await fetch('https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics&id=' +
+        videoId + '&key=' + process.env.YOUTUBE_API_KEY);
+      const yj = await yt.json();
+      const item = (yj.items || [])[0];
+      if (!item) return send(res, 404, { error: 'video tidak ditemukan' });
+      const row = {
+        user_id: user, platform: body.platform || 'konten.com',
+        campaign: body.campaign || '-', channel: item.snippet.channelTitle,
+        title: item.snippet.title,
+        video_url: 'https://youtube.com/shorts/' + videoId, video_id: videoId,
+        views: Number(item.statistics.viewCount || 0), status: 'Belum Submit',
+        min_cpm: Number(body.minCpm) || null,
+        upload_time: item.snippet.publishedAt,
+        report_date: String(item.snippet.publishedAt).slice(0, 10),
+      };
+      const r = await sb('/rest/v1/pub_reports?on_conflict=user_id,video_id',
+        { method: 'POST', body: JSON.stringify([row]) });
+      if (r.status >= 400) return send(res, 502, { error: 'gagal simpan', detail: r.text.slice(0, 200) });
+      return send(res, 200, { ok: true, video: row });
     }
     return send(res, 404, { error: 'route tidak ada' });
   } catch (e) {

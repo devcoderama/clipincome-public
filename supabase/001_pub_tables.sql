@@ -1,5 +1,6 @@
 -- ClipIncome publik (3 user) — tabel terpisah, tidak mengganggu tabel pribadi.
--- Jalankan sekali di Supabase SQL Editor.
+-- Jalankan sekali di SQL Editor project Supabase BARU khusus ClipIncome publik.
+-- JANGAN jalankan di project pribadi Rams.
 create table if not exists public.pub_users (
   id text primary key,               -- user1/user2/user3
   token_hash text not null,          -- sha256 token akses API
@@ -15,7 +16,7 @@ create table if not exists public.pub_reports (
   pay_at_min bigint, pay_at_full bigint,
   upload_time text, report_date date,
   updated_at timestamptz default now(),
-  unique (user_id, platform, video_url)
+  unique (user_id, video_id)
 );
 create table if not exists public.pub_channels (
   id bigint generated always as identity primary key,
