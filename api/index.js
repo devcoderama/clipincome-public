@@ -74,15 +74,41 @@ module.exports = async (req, res) => {
       // Views realtime YouTube untuk video user ini (key hanya di server).
       const ids = [...new Set((reports.json || []).map(r => r.video_id).filter(Boolean))].slice(0, 50);
       let ytViews = {};
+      // Nama + avatar channel asli dari YouTube (server-side, key di env).
+      let channelInfo = {};
       if (ids.length && process.env.YOUTUBE_API_KEY) {
-        const yt = await fetch('https://www.googleapis.com/youtube/v3/videos?part=statistics&id=' +
+        const yt = await fetch('https://www.googleapis.com/youtube/v3/videos?part=statistics,snippet&id=' +
           ids.join(',') + '&key=' + process.env.YOUTUBE_API_KEY);
         const yj = await yt.json();
-        for (const item of yj.items || []) ytViews[item.id] = Number(item.statistics.viewCount || 0);
+        const byVideo = {};
+        for (const item of yj.items || []) {
+          ytViews[item.id] = Number(item.statistics?.viewCount || 0);
+          if (item.snippet?.channelId) byVideo[item.id] = item.snippet;
+        }
+        const chanIds = [...new Set(Object.values(byVideo).map(x => x.channelId))].slice(0, 50);
+        let chanById = {};
+        if (chanIds.length) {
+          const ch = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&id=' +
+            chanIds.join(',') + '&key=' + process.env.YOUTUBE_API_KEY);
+          const cj = await ch.json();
+          for (const c of cj.items || []) chanById[c.id] = c.snippet;
+        }
+        for (const r of reports.json || []) {
+          const sn = byVideo[r.video_id];
+          if (!sn || !r.channel) continue;
+          const cs = chanById[sn.channelId] || {};
+          channelInfo[String(r.channel).toLowerCase().replace(/^@/, '')] = {
+            name: cs.title || sn.channelTitle || '',
+            handle: cs.customUrl || ('@' + String(r.channel).replace(/^@/, '')),
+            avatar: cs.thumbnails?.medium?.url || cs.thumbnails?.default?.url || '',
+          };
+        }
       }
+      const cleanReports = (reports.json || []).filter(r =>
+        r.channel && String(r.channel).trim() && String(r.channel).trim().toLowerCase() !== 'null');
       return send(res, 200, {
-        user, reports: reports.json || [], channels: channels.json || [],
-        payout: (payout.json || [])[0] || null, ytViews,
+        user, reports: cleanReports, channels: channels.json || [],
+        payout: (payout.json || [])[0] || null, ytViews, channelInfo,
         targets: targets.status < 400 ? ((targets.json || [])[0]?.targets || []) : null,
         fetchedAt: new Date().toISOString(),
       });
@@ -99,7 +125,12 @@ module.exports = async (req, res) => {
       if (!dbReady()) return send(res, 200, { ok: false, saved: 0, database_belum_siap: true, error: DB_BELUM_SIAP });
       // Hasil scraping sesi user di aplikasi (konten.com/whop/ternak).
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
-      const rows = (body.reports || []).slice(0, 200).map(r => ({ ...r, user_id: user }));
+      const rawRows = (body.reports || []).slice(0, 200).map(r => ({ ...r, user_id: user }));
+      // PostgREST bulk upsert menolak baris dengan set kunci berbeda
+      // (PGRST102) — samakan kunci semua baris, yang kosong diisi null.
+      const allKeys = [...new Set(rawRows.flatMap(r => Object.keys(r)))];
+      const rows = rawRows.map(r =>
+        Object.fromEntries(allKeys.map(k => [k, r[k] === undefined ? null : r[k]])));
       let saved = 0;
       if (rows.length) {
         let r = await sb('/rest/v1/pub_reports?on_conflict=user_id,video_id',
@@ -111,8 +142,16 @@ module.exports = async (req, res) => {
           r = await sb('/rest/v1/pub_reports?on_conflict=user_id,video_id',
             { method: 'POST', body: JSON.stringify(stripped) });
         }
-        if (r.status >= 400) return send(res, 200, { ok: false, saved: 0, database_belum_siap: true, error: DB_BELUM_SIAP });
+        if (r.status >= 400) return send(res, 200, { ok: false, saved: 0, database_belum_siap: true, error: DB_BELUM_SIAP, detail: String(r.text || '').slice(0, 200) });
         saved = rows.length;
+      }
+      // Bersihkan baris lama hasil scrape tanpa channel/judul
+      // (channel null/kosong) untuk platform ini supaya tidak
+      // nyangkut sebagai channel 'null' di aplikasi.
+      if (body.platform) {
+        const plat = encodeURIComponent(body.platform);
+        await sb(`/rest/v1/pub_reports?user_id=eq.${user}&platform=eq.${plat}&or=(channel.is.null,channel.eq.,channel.eq.null)`,
+          { method: 'DELETE' });
       }
       if (body.payout) {
         const pr = await sb('/rest/v1/pub_payout?on_conflict=user_id',

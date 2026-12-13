@@ -322,11 +322,17 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
     var payoutSum = 0L
     for (i in 0 until items.length()) {
         val o = items.optJSONObject(i) ?: continue
-        val url = pick(o, "video_url", "url", "link", "youtube_url", "content_url")
-        var vid = pick(o, "video_id", "youtube_video_id", "content_id")
-        if (vid == null && url != null) {
-            vid = Regex("(?:shorts/|watch\\?v=|youtu\\.be/|embed/)([A-Za-z0-9_-]{5,})")
-                .find(url)?.groupValues?.get(1)
+        val url = pick(o, "video_url", "url", "link", "youtube_url", "content_url",
+            "link_url", "post_url", "media_url", "permalink")
+        var vid = pick(o, "video_id", "youtube_video_id", "content_id", "youtube_id")
+        if (vid != null && !Regex("^[A-Za-z0-9_-]{6,20}$").matches(vid)) vid = null
+        if (vid == null) {
+            val sumber = listOfNotNull(url, pick(o, "thumbnail_url", "thumbnail"))
+            for (src in sumber) {
+                vid = Regex("(?:shorts/|watch\\?v=|youtu\\.be/|embed/|vi/)([A-Za-z0-9_-]{5,})")
+                    .find(src)?.groupValues?.get(1)
+                if (vid != null) break
+            }
         }
         if (vid == null) continue
         val statusRaw = pick(o, "status", "display_status", "review_status",

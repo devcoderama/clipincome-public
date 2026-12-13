@@ -485,7 +485,11 @@ fun ClipIncomeApp() {
             Thread {
                 val msg = runCatching {
                     Api.token = prefs.getString("api_token", "") ?: ""
-                    Api.ingest(result.payload)
+                    val savedMsg = Api.ingest(result.payload)
+                    check(!savedMsg.contains("belum siap", true) &&
+                        !savedMsg.contains("0 laporan")) {
+                        "data tidak tersimpan di server ($savedMsg)"
+                    }
                     "Sinkron $name berhasil: ${result.videoCount} video" +
                         (result.payoutText?.let { " • $it" } ?: "")
                 }.getOrElse { "Sinkron $name gagal: ${it.message}" }
@@ -1451,8 +1455,9 @@ private fun ChartsScreen(data: ClipData) {
         .entries.sortedByDescending { it.value.second }
     // Per tanggal cair: payout_date bila ada, cadangan approved_at
     // (status_date) lalu tanggal submit — jangan kosong bila ada approved.
-    val byPayout = approved.mapNotNull { row ->
-            (row.payoutDate ?: row.statusDate ?: row.reportDate)?.let { it to row }
+    val byPayout = approved.map { row ->
+            (row.payoutDate ?: row.statusDate ?: row.reportDate
+                ?: parseDate(row.uploadTime) ?: java.time.LocalDate.now()) to row
         }
         .groupBy({ it.first }, { it.second })
         .mapValues { (_, rows) -> pair(rows) }
@@ -1656,16 +1661,19 @@ private fun VideoDetailDialog(row: ReportRow, onDismiss: () -> Unit) {
                     }
                 }
                 if (row.isPending) PendingProgress(row, null)
-                if (row.description.isNotBlank()) {
-                    Spacer(Modifier.height(12.dp))
-                    Text("Deskripsi", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    Text(row.description, color = Muted, fontSize = 13.sp)
-                }
-                if (hashtags.isNotEmpty()) {
-                    Spacer(Modifier.height(12.dp))
-                    Text("Hashtag / tag", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    Text(hashtags.joinToString(" "), color = Blue, fontSize = 13.sp)
-                }
+                Spacer(Modifier.height(12.dp))
+                Text("Deskripsi", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(row.description.ifBlank { "Belum ada deskripsi — sinkron ulang buat mengambilnya." },
+                    color = Muted, fontSize = 13.sp)
+                Spacer(Modifier.height(12.dp))
+                Text("Hashtag", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(if (hashtags.isEmpty()) "-" else hashtags.joinToString(" "),
+                    color = Blue, fontSize = 13.sp)
+                Spacer(Modifier.height(12.dp))
+                Text("Tag", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text((hashtags.map { it.removePrefix("#") } +
+                    listOf(shortCampaign(row.campaign))).distinct().joinToString(", "),
+                    color = Muted, fontSize = 13.sp)
             }
         },
         confirmButton = {
@@ -1932,6 +1940,37 @@ private fun LainnyaScreen(onOpen: (String) -> Unit) {
 }
 
 @Composable
+private fun ChannelAvatar(data: ClipData, handle: String) {
+    val url = data.channelAvatarOf(handle)
+    var bitmap by remember(url) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(url) {
+        if (url.isBlank()) return@LaunchedEffect
+        bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                java.net.URL(url).openStream()
+                    .use { android.graphics.BitmapFactory.decodeStream(it) }
+            }.getOrNull()
+        }
+    }
+    Box(
+        Modifier.size(48.dp).clip(CircleShape).background(Blue.copy(alpha = 0.12f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            androidx.compose.foundation.Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Foto profil channel",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            )
+        } else {
+            Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = Blue)
+        }
+    }
+}
+
+@Composable
 private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
     val totals = data.approved.groupBy { it.channel }
         .mapValues { (_, rows) -> rows.sumOf { it.estPayout ?: 0 } }
@@ -1964,21 +2003,18 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
                     Modifier.padding(18.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(Blue.copy(alpha = 0.12f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = Blue)
-                    }
+                    ChannelAvatar(data, name)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(name, fontWeight = FontWeight.Bold)
+                        Text(
+                            data.channelNameOf(name) + " • @" +
+                                name.removePrefix("@"),
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         Text(
                             listOfNotNull(
-                                channel?.handle?.ifBlank { null },
                                 "$videos video tercatat",
                                 pendingByChannel[name]?.size?.let { "$it pending" },
                                 channel?.totalSubs?.let { "${formatCount(it.toLong())} subs" },

@@ -89,7 +89,14 @@ data class ClipData(
     val databaseBelumSiap: Boolean = false,
     /** Target per user dari API/database; null = tabel belum ada. */
     val targetsJson: String? = null,
+    /** Nama + avatar channel asli dari YouTube via API, kunci handle kecil tanpa @. */
+    val channelInfo: Map<String, Pair<String, String>> = emptyMap(),
 ) {
+    fun channelNameOf(handle: String): String =
+        channelInfo[handle.lowercase().removePrefix("@")]?.first?.ifBlank { null } ?: handle
+    fun channelAvatarOf(handle: String): String =
+        channelInfo[handle.lowercase().removePrefix("@")]?.second ?: ""
+
     fun ytViewsOf(row: ReportRow): Long? = row.videoId?.let { ytViews[it] }
     /** Total view YouTube realtime video yang sudah di-submit (Approved + Pending). */
     /**
@@ -206,9 +213,22 @@ object Api {
             PayoutStatus(it, payoutObj.optString("sedang_diproses").toLongOrNull(),
                 payoutObj.optString("bulan_ini").toLongOrNull())
         }
-        return ClipData(reports, channels, System.currentTimeMillis(), ytViews, payout,
+        // Baris lama tanpa channel (scrape gagal) jangan ditampilkan.
+        val cleanReports = reports.filter {
+            it.channel.isNotBlank() && it.channel != "-" &&
+                !it.channel.equals("null", ignoreCase = true)
+        }
+        val infoObj = root.optJSONObject("channelInfo")
+        val channelInfo = buildMap {
+            infoObj?.keys()?.forEach { k ->
+                val o = infoObj.optJSONObject(k)
+                if (o != null) put(k, o.optString("name") to o.optString("avatar"))
+            }
+        }
+        return ClipData(cleanReports, channels, System.currentTimeMillis(), ytViews, payout,
             root.optBoolean("database_belum_siap", false),
-            if (root.isNull("targets")) null else root.optJSONArray("targets")?.toString())
+            if (root.isNull("targets")) null else root.optJSONArray("targets")?.toString(),
+            channelInfo)
     }
 
 /** Kirim hasil scraping sesi user ke /api/ingest. Balas pesan server. */
