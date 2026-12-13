@@ -1,0 +1,265 @@
+package com.devcoderama.clipincome
+
+import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URL
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+/** Satu baris laporan harian clipping (tabel public.daily_reports di Supabase). */
+data class ReportRow(
+    val reportDate: LocalDate?,
+    val campaign: String,
+    val platform: String,
+    val aiName: String,
+    val channel: String,
+    val title: String,
+    val videoUrl: String,
+    val views: Int?,
+    val status: String,
+    val estPayout: Long?,
+    val payoutDate: LocalDate?,
+    val statusDate: LocalDate?,
+    val minCpm: Int? = null,
+    val fullCpm: Int? = null,
+    val payAtMin: Long? = null,
+    val payAtFull: Long? = null,
+    /** Teks jam upload dari laporan, mis. "2026-12-13 11:08" (boleh kosong). */
+    val uploadTime: String = "",
+) {
+    /**
+     * Estimasi payout konten.com untuk jumlah views tertentu.
+     * Di bawah CPM penuh tarif = Bayaran Awal / Min CPM per view;
+     * mencapai CPM penuh tarif naik ke Bayaran Penuh / CPM Penuh per view
+     * (terverifikasi dari data analitik: Karomah Rp4,8/view, Teh Pucuk
+     * Rp3,2/view di bawah 10 rb dan Rp6,4/view di atasnya).
+     */
+    fun projectedPayout(forViews: Long): Long? {
+        val min = minCpm ?: return null
+        val payMin = payAtMin ?: return null
+        if (min <= 0 || forViews < min) return 0L
+        val full = fullCpm
+        val payFull = payAtFull
+        return if (full != null && payFull != null && full > 0 && forViews >= full) {
+            forViews * payFull / full
+        } else {
+            forViews * payMin / min
+        }
+    }
+    /** ID video YouTube dari URL (shorts/watch/youtu.be). */
+    val videoId: String?
+        get() = Regex("(?:shorts/|watch\\?v=|youtu\\.be/)([A-Za-z0-9_-]{6,})")
+            .find(videoUrl)?.groupValues?.get(1)
+    val isApproved get() = status.equals("Approved", ignoreCase = true)
+    val isPending get() = status.equals("Pending", ignoreCase = true)
+    /** Sudah upload tapi belum di-submit ke platform (status laporan harian). */
+    val isBelumSubmit get() = status.contains("Belum Submit", ignoreCase = true)
+    /** Tanggal yang dipakai buat urutan penghasilan: cair, lalu status, lalu upload. */
+    val incomeDate: LocalDate? get() = payoutDate ?: statusDate ?: reportDate
+}
+
+data class ChannelRow(
+    val name: String,
+    val handle: String,
+    val aiName: String,
+    val totalVideo: Int?,
+    val totalSubs: Int?,
+    val totalViews: Long?,
+    val channelUrl: String,
+)
+
+/** Status payout konten.com (clipper-earnings): bisa dicairkan + sedang diproses. */
+data class PayoutStatus(
+    val bisaDicairkan: Long,
+    val sedangDiproses: Long?,
+)
+
+data class ClipData(
+    val reports: List<ReportRow>,
+    val channels: List<ChannelRow>,
+    val fetchedAtMillis: Long,
+    /** View realtime YouTube per video ID (tabel public.yt_views). */
+    val ytViews: Map<String, Long> = emptyMap(),
+    /** Null bila data payout belum ada — kartu disembunyikan, bukan Rp0 palsu. */
+    val payout: PayoutStatus? = null,
+) {
+    fun ytViewsOf(row: ReportRow): Long? = row.videoId?.let { ytViews[it] }
+    /** Total view YouTube realtime video yang sudah di-submit (Approved + Pending). */
+    /**
+     * Proyeksi total approved kalau view YouTube realtime sudah masuk
+     * hitungan platform. Hanya konten.com (Whop mata uang USD, terpisah);
+     * video tanpa data YT/CPM memakai est_payout saat ini.
+     */
+    /** Proyeksi payout satu baris bila view YT realtime masuk platform. */
+    fun projectedOf(row: ReportRow): Long {
+        val yt = ytViewsOf(row)
+        return if (yt != null && row.platform.equals("konten.com", ignoreCase = true)) {
+            row.projectedPayout(yt) ?: (row.estPayout ?: 0)
+        } else {
+            row.estPayout ?: 0
+        }
+    }
+    val totalProjectedApproved: Long
+        get() = approved.sumOf { projectedOf(it) }
+    val totalYtViewsSubmitted: Long
+        get() = reports.filter { it.isApproved || it.isPending }
+            .sumOf { ytViewsOf(it) ?: 0L }
+    val approved get() = reports.filter { it.isApproved && (it.estPayout ?: 0) > 0 }
+    val pending get() = reports.filter { it.isPending }
+    /** Video sudah upload, belum submit — urut view YT realtime tertinggi. */
+    val belumSubmit: List<ReportRow>
+        get() = reports.filter { it.isBelumSubmit }
+            .sortedByDescending { ytViewsOf(it) ?: (it.views ?: 0).toLong() }
+    val totalApproved get() = approved.sumOf { it.estPayout ?: 0 }
+    /** Views video yang sudah di-submit (Approved + Pending), semua platform. */
+    val totalViewsSubmitted: Long
+        get() = reports.filter { it.isApproved || it.isPending }.sumOf { (it.views ?: 0).toLong() }
+    /** Views konten.com saja (Approved + Pending) — sama dengan Total Views di clipper-analytic. */
+    val totalViewsKonten: Long
+        get() = reports.filter {
+            (it.isApproved || it.isPending) && it.platform.equals("konten.com", ignoreCase = true)
+        }.sumOf { (it.views ?: 0).toLong() }
+    /** Views video submit milik satu channel (Approved + Pending). */
+    fun viewsSubmittedOf(channel: String): Long =
+        reports.filter { it.channel == channel && (it.isApproved || it.isPending) }
+            .sumOf { (it.views ?: 0).toLong() }
+}
+
+object Api {
+    /** Token akses user (diisi dari Pengaturan, disimpan lokal di HP). */
+    var token: String = ""
+
+    fun fetch(): ClipData {
+        check(BuildConfig.API_URL.isNotBlank()) { "API_URL belum disuntikkan saat build" }
+        check(token.isNotBlank()) { "Token akses belum diisi di Pengaturan" }
+        val conn = URL(BuildConfig.API_URL.trimEnd('/') + "/api/data")
+            .openConnection() as HttpURLConnection
+        conn.connectTimeout = 20_000
+        conn.readTimeout = 30_000
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        conn.setRequestProperty("Accept", "application/json")
+        val code = conn.responseCode
+        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+            ?.bufferedReader()?.readText().orEmpty()
+        conn.disconnect()
+        check(code in 200..299) { "API HTTP $code" }
+        val root = org.json.JSONObject(body)
+        val reportsJson = root.optJSONArray("reports") ?: JSONArray()
+        val channelsJson = root.optJSONArray("channels") ?: JSONArray()
+        val reports = buildList {
+            for (i in 0 until reportsJson.length()) {
+                val o = reportsJson.getJSONObject(i)
+                add(ReportRow(
+                    reportDate = parseDate(o.optString("report_date")),
+                    campaign = o.optString("campaign").ifBlank { "-" },
+                    platform = o.optString("platform"),
+                    aiName = o.optString("ai_name"),
+                    channel = o.optString("channel").ifBlank { "-" },
+                    title = o.optString("title"),
+                    videoUrl = o.optString("video_url"),
+                    views = o.optString("views").toIntOrNull(),
+                    status = o.optString("status"),
+                    estPayout = parseMoney(o.optString("est_payout")),
+                    payoutDate = parseDate(o.optString("payout_date")),
+                    statusDate = parseDate(o.optString("status_date")),
+                    minCpm = o.optString("min_cpm").toIntOrNull(),
+                    fullCpm = o.optString("full_cpm").toIntOrNull(),
+                    payAtMin = parseMoney(o.optString("pay_at_min")),
+                    payAtFull = parseMoney(o.optString("pay_at_full")),
+                    uploadTime = o.optString("upload_time"),
+                ))
+            }
+        }
+        val channels = buildList {
+            for (i in 0 until channelsJson.length()) {
+                val o = channelsJson.getJSONObject(i)
+                add(ChannelRow(
+                    name = o.optString("name").ifBlank { "-" },
+                    handle = o.optString("handle"),
+                    aiName = o.optString("platform"),
+                    totalVideo = o.optString("total_video").toIntOrNull(),
+                    totalSubs = o.optString("total_subs").toIntOrNull(),
+                    totalViews = o.optString("total_views").toLongOrNull(),
+                    channelUrl = o.optString("channel_url"),
+                ))
+            }
+        }
+        val ytObj = root.optJSONObject("ytViews")
+        val ytViews = buildMap {
+            ytObj?.keys()?.forEach { k -> ytObj.optString(k).toLongOrNull()?.let { put(k, it) } }
+        }
+        val payoutObj = root.optJSONObject("payout")
+        val payout = payoutObj?.optString("bisa_dicairkan")?.toLongOrNull()?.let {
+            PayoutStatus(it, payoutObj.optString("sedang_diproses").toLongOrNull())
+        }
+        return ClipData(reports, channels, System.currentTimeMillis(), ytViews, payout)
+    }
+}
+
+/** "20840", "Rp20.840", "20.840" -> 20840. Kosong/bukan angka -> null. */
+fun parseMoney(raw: String?): Long? {
+    if (raw.isNullOrBlank()) return null
+    val digits = raw.filter { it.isDigit() }
+    if (digits.isEmpty()) return null
+    // Format desimal USD Whop ("4.50") belum masuk sheet sebagai est_payout;
+    // semua nilai saat ini rupiah bulat.
+    return digits.toLongOrNull()
+}
+
+/** Tanggal ISO (2026-12-16), serial Excel (46372), atau kosong. */
+fun parseDate(raw: String?): LocalDate? {
+    if (raw.isNullOrBlank()) return null
+    val s = raw.trim()
+    runCatching { return LocalDate.parse(s.take(10)) }
+    val serial = s.toDoubleOrNull() ?: return null
+    if (serial < 20000 || serial > 80000) return null
+    return LocalDate.of(1899, 12, 30).plusDays(serial.toLong())
+}
+
+private val idLocale = Locale("in", "ID")
+private val dateFmt = DateTimeFormatter.ofPattern("d MMM yyyy", idLocale)
+private val dateFmtShort = DateTimeFormatter.ofPattern("d MMM", idLocale)
+
+fun formatRupiah(value: Long): String {
+    val grouped = value.toString().reversed().chunked(3).joinToString(".").reversed()
+    return "Rp$grouped"
+}
+
+fun formatDate(date: LocalDate?): String = date?.format(dateFmt) ?: "-"
+
+/** "13 Des 2026, 11:08 WIB" dari upload_time "2026-12-13 11:08"; tanpa jam bila kosong. */
+fun formatUploadDateTime(row: ReportRow): String {
+    val jam = Regex("""(\d{1,2}):(\d{2})""").find(row.uploadTime)
+    val tanggal = formatDate(row.reportDate)
+    return if (jam != null) {
+        val hh = jam.groupValues[1].padStart(2, '0')
+        "$tanggal, $hh:${jam.groupValues[2]} WIB"
+    } else {
+        tanggal
+    }
+}
+fun formatDateShort(date: LocalDate?): String = date?.format(dateFmtShort) ?: "-"
+
+fun formatCount(value: Long?): String {
+    if (value == null) return "-"
+    return when {
+        value >= 1_000_000 -> String.format(idLocale, "%.1f jt", value / 1_000_000.0)
+        value >= 1_000 -> String.format(idLocale, "%.1f rb", value / 1_000.0)
+        else -> value.toString()
+    }
+}
+
+/** Emoji + warna kategori per campaign, gaya iSpend (emoji di lingkaran pastel). */
+fun campaignEmoji(campaign: String): String = when {
+    campaign.contains("Teh Pucuk", true) -> "🍵"
+    campaign.contains("Karomah", true) -> "🐐"
+    campaign.contains("Miranda", true) -> "💇"
+    campaign.contains("Milkow", true) -> "🥛"
+    campaign.contains("Secret Clean", true) -> "🧴"
+    campaign.contains("Nada", true) -> "🎵"
+    campaign.contains("King Cello", true) -> "📈"
+    campaign.contains("Ella", true) -> "🎤"
+    campaign.contains("Mumford", true) -> "🪕"
+    else -> "🎬"
+}

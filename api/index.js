@@ -1,0 +1,93 @@
+// ClipIncome publik API (Vercel serverless).
+// Env wajib (hanya di Vercel, tidak pernah di repo/APK):
+//   SUPABASE_URL, SUPABASE_ANON_KEY, YOUTUBE_API_KEY,
+//   USER_TOKENS = "user1:token1,user2:token2,user3:token3"
+const crypto = require('crypto');
+
+function users() {
+  const map = {};
+  for (const part of (process.env.USER_TOKENS || '').split(',')) {
+    const [id, token] = part.split(':');
+    if (id && token) map[crypto.createHash('sha256').update(token.trim()).digest('hex')] = id.trim();
+  }
+  return map;
+}
+function auth(req) {
+  const h = req.headers.authorization || '';
+  const token = h.replace(/^Bearer\s+/i, '');
+  if (!token) return null;
+  return users()[crypto.createHash('sha256').update(token).digest('hex')] || null;
+}
+async function sb(path, opts = {}) {
+  const r = await fetch(process.env.SUPABASE_URL + path, {
+    ...opts,
+    headers: {
+      apikey: process.env.SUPABASE_ANON_KEY,
+      Authorization: 'Bearer ' + process.env.SUPABASE_ANON_KEY,
+      'Content-Type': 'application/json',
+      Prefer: 'resolution=merge-duplicates,return=representation',
+      ...(opts.headers || {}),
+    },
+  });
+  const text = await r.text();
+  let json = null; try { json = JSON.parse(text); } catch {}
+  return { status: r.status, json, text };
+}
+function send(res, code, obj) { res.status(code).json(obj); }
+
+module.exports = async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const route = url.pathname.replace(/^\/api\/?/, '');
+  if (route === 'health') return send(res, 200, { ok: true, service: 'clipincome-public' });
+  const user = auth(req);
+  if (!user) return send(res, 401, { error: 'token tidak valid' });
+
+  try {
+    if (route === 'data' && req.method === 'GET') {
+      const [reports, channels, payout] = await Promise.all([
+        sb(`/rest/v1/pub_reports?user_id=eq.${user}&order=report_date.desc&limit=1000`),
+        sb(`/rest/v1/pub_channels?user_id=eq.${user}`),
+        sb(`/rest/v1/pub_payout?user_id=eq.${user}`),
+      ]);
+      if (reports.status >= 400) return send(res, 502, { error: 'database belum siap', detail: reports.text.slice(0, 200) });
+      // Views realtime YouTube untuk video user ini (key hanya di server).
+      const ids = [...new Set((reports.json || []).map(r => r.video_id).filter(Boolean))].slice(0, 50);
+      let ytViews = {};
+      if (ids.length && process.env.YOUTUBE_API_KEY) {
+        const yt = await fetch('https://www.googleapis.com/youtube/v3/videos?part=statistics&id=' +
+          ids.join(',') + '&key=' + process.env.YOUTUBE_API_KEY);
+        const yj = await yt.json();
+        for (const item of yj.items || []) ytViews[item.id] = Number(item.statistics.viewCount || 0);
+      }
+      return send(res, 200, {
+        user, reports: reports.json || [], channels: channels.json || [],
+        payout: (payout.json || [])[0] || null, ytViews,
+        fetchedAt: new Date().toISOString(),
+      });
+    }
+    if (route === 'ingest' && req.method === 'POST') {
+      // Hasil scraping sesi user di aplikasi (konten.com/whop/ternak).
+      const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+      const rows = (body.reports || []).slice(0, 200).map(r => ({ ...r, user_id: user }));
+      let saved = 0;
+      if (rows.length) {
+        const r = await sb('/rest/v1/pub_reports?on_conflict=user_id,platform,video_url',
+          { method: 'POST', body: JSON.stringify(rows) });
+        if (r.status >= 400) return send(res, 502, { error: 'gagal simpan laporan', detail: r.text.slice(0, 200) });
+        saved = rows.length;
+      }
+      if (body.payout) {
+        await sb('/rest/v1/pub_payout?on_conflict=user_id',
+          { method: 'POST', body: JSON.stringify({ ...body.payout, user_id: user }) });
+      }
+      if ((body.channels || []).length) {
+        await sb('/rest/v1/pub_channels?on_conflict=user_id,name',
+          { method: 'POST', body: JSON.stringify(body.channels.map(c => ({ ...c, user_id: user }))) });
+      }
+      return send(res, 200, { ok: true, saved });
+    }
+    return send(res, 404, { error: 'route tidak ada' });
+  } catch (e) {
+    return send(res, 500, { error: String(e).slice(0, 200) });
+  }
+};
