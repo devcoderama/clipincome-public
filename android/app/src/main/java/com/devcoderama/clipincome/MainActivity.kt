@@ -77,6 +77,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -385,6 +386,12 @@ fun ClipIncomeApp() {
     var syncing by remember { mutableStateOf<Set<String>>(emptySet()) }
     var syncQueue by remember { mutableStateOf<List<String>>(emptyList()) }
     var syncStatus by remember { mutableStateOf<String?>(null) }
+    // Progres sinkron buat overlay persenan: target tahap nyata +
+    // label tahap; angka tampil dianimasikan naik di antara tahap,
+    // mentok 99% sampai benar-benar selesai lalu 100%.
+    var syncTarget by remember { mutableIntStateOf(0) }
+    var syncStage by remember { mutableStateOf("") }
+    var syncBackground by remember { mutableStateOf(false) }
     var connectedTick by remember { mutableIntStateOf(0) }
     // Referensi maju: finishSync (antrean) memanggil syncPlatform yang
     // didefinisikan sesudahnya.
@@ -403,14 +410,17 @@ fun ClipIncomeApp() {
         }
     }
 
-    fun syncPlatform(name: String) {
+    fun syncPlatform(name: String, background: Boolean = false) {
         if (name in syncing || name in syncQueue) return
         if (syncing.isNotEmpty()) {
             syncQueue = syncQueue + name
             return
         }
         val url = Platforms.first { it.first == name }.second
+        syncBackground = background
         syncing = syncing + name
+        syncTarget = 5
+        syncStage = "Menyiapkan sesi…"
         syncStatus = "Menyinkronkan $name…"
         // WebView sinkron ukuran layar nyata di belakang overlay loading
         // (lihat bawah) — BUKAN 1dp: SPA + IntersectionObserver butuh
@@ -423,6 +433,8 @@ fun ClipIncomeApp() {
         var apiStarted = false
         var analyticResult: ScrapeResult? = null
         var lastDebug = "belum ada hasil scrape"
+        var bestScrape: ScrapeResult? = null
+        var stablePolls = 0
         var apiError: String? = null
         var finished = false
         // Watchdog keras: apa pun yang macet (callback JS tidak pernah
@@ -442,6 +454,12 @@ fun ClipIncomeApp() {
             if (finished) return
             finished = true
             handler.removeCallbacks(watchdog)
+            if (ok) {
+                syncTarget = 100
+                syncStage = "Selesai"
+                handler.postDelayed({ finishSync(name, msg, ok) }, 700)
+                return
+            }
             if (!ok) {
                 // Log error sinkron buat dibaca FufUkAfa di pub_crash.
                 CrashReporter.report(
@@ -453,6 +471,8 @@ fun ClipIncomeApp() {
             finishSync(name, msg, ok)
         }
         fun ingestAndFinish(result: ScrapeResult) {
+            syncTarget = 90
+            syncStage = "Menyimpan data…"
             Thread {
                 val msg = runCatching {
                     Api.token = prefs.getString("api_token", "") ?: ""
@@ -462,6 +482,35 @@ fun ClipIncomeApp() {
                 }.getOrElse { "Sinkron $name gagal: ${it.message}" }
                 handler.post { finishOnce(msg, !msg.contains("gagal")) }
             }.start()
+        }
+        fun payoutInBackground(platform: String, wv: android.webkit.WebView) {
+            if (platform != "konten.com") return
+            handler.postDelayed({
+                if (platform in syncing) return@postDelayed
+                wv.loadUrl("https://konten.com/clipper-earnings")
+                var tries = 0
+                fun tryPayout() {
+                    if (platform in syncing || tries++ > 4) return
+                    wv.evaluateJavascript("($SCRAPE_JS)('$platform')") { raw ->
+                        val r = runCatching {
+                            buildIngestPayload(platform, raw ?: "null")
+                        }.getOrNull()
+                        val payout = r?.payload?.optJSONObject("payout")
+                        if (payout != null) {
+                            Thread {
+                                runCatching {
+                                    Api.token = prefs.getString("api_token", "") ?: ""
+                                    Api.ingest(org.json.JSONObject()
+                                        .put("reports", org.json.JSONArray())
+                                        .put("payout", payout))
+                                }
+                                handler.post { load() }
+                            }.start()
+                        } else handler.postDelayed({ tryPayout() }, 2_000)
+                    }
+                }
+                handler.postDelayed({ tryPayout() }, 2_500)
+            }, 1_500)
         }
         fun poll() {
             val wv = webViews[name]
@@ -477,6 +526,8 @@ fun ClipIncomeApp() {
             if (apiPhase) {
                 if (apiStarted) return
                 apiStarted = true
+                syncTarget = 30
+                syncStage = "Mengambil token sesi…"
                 // Tahap token maks 10 dtk: hunt token di storage/cookie
                 // sesi WebView; callback tidak balik = lanjut fallback.
                 var tokenDone = false
@@ -502,6 +553,8 @@ fun ClipIncomeApp() {
                     val cookieHeader = android.webkit.CookieManager.getInstance()
                         .getCookie(url)
                     // Tahap API maks ~20 dtk native (tanpa CORS WebView).
+                    syncTarget = 55
+                    syncStage = "Memanggil API $name…"
                     Thread {
                         val fetched = fetchPlatformApi(name, token, cookieHeader)
                         handler.post {
@@ -511,12 +564,9 @@ fun ClipIncomeApp() {
                                 apiResult != null && apiResult.videoCount > 0 &&
                                     name != "konten.com" -> ingestAndFinish(apiResult)
                                 apiResult != null && apiResult.videoCount > 0 -> {
-                                    payoutPhase = true
-                                    analyticResult = apiResult
-                                    deadline = System.currentTimeMillis() + 15_000
-                                    syncStatus = "Menyinkronkan $name\u2026 mengambil payout\u2026"
-                                    wv.loadUrl("https://konten.com/clipper-earnings")
-                                    handler.postDelayed({ poll() }, 3_000)
+                                    // Video tampil dulu hitungan detik;
+                                    // payout menyusul di latar.
+                                    ingestAndFinish(apiResult)
                                 }
                                 else -> {
                                     apiError = (fetched.errorText ?: "API gagal") +
@@ -531,6 +581,10 @@ fun ClipIncomeApp() {
                     }.start()
                 }
                 return
+            }
+            if (!payoutPhase) {
+                syncTarget = maxOf(syncTarget, 65)
+                syncStage = "Membaca halaman…"
             }
             // Scroll bertahap memicu lazy-load kartu di bawah fold.
             wv.evaluateJavascript(
@@ -570,15 +624,27 @@ fun ClipIncomeApp() {
                             base.payload, base.videoCount, result.payoutText,
                             false, base.debugText))
                     }
+                    !payoutPhase && result != null && result.videoCount > 0 &&
+                        System.currentTimeMillis() < deadline &&
+                        run {
+                            if (result.videoCount > (bestScrape?.videoCount ?: 0)) {
+                                bestScrape = result; stablePolls = 0
+                            } else stablePolls++
+                            stablePolls < 2
+                        } -> handler.postDelayed({ poll() }, 2_000)
                     !payoutPhase && result != null &&
                         (result.videoCount > 0 || result.payoutText != null) -> {
+                        val result = if ((bestScrape?.videoCount ?: 0) > result.videoCount)
+                            bestScrape!! else result
                         // konten.com: payout (Bisa Dicairkan) ada di halaman
                         // earnings, bukan analitik. Ambil sekalian.
                         if (name == "konten.com" && result.videoCount > 0 &&
                             result.payload.optJSONObject("payout") == null) {
                             payoutPhase = true
                             analyticResult = result
-                            deadline = System.currentTimeMillis() + 15_000
+                            deadline = System.currentTimeMillis() + 8_000
+                            syncTarget = 75
+                            syncStage = "Mengambil payout…"
                             syncStatus = "Menyinkronkan $name… mengambil payout…"
                             wv.loadUrl("https://konten.com/clipper-earnings")
                             handler.postDelayed({ poll() }, 3_000)
@@ -611,8 +677,10 @@ fun ClipIncomeApp() {
                 finishOnce("Sinkron $name gagal: WebView tidak siap.", false)
             } else {
                 wv.onResume()
+                syncTarget = 15
+                syncStage = "Membuka halaman $name…"
                 wv.loadUrl(url)
-                handler.postDelayed({ poll() }, 4_000)
+                handler.postDelayed({ poll() }, 300)
             }
         }, 300)
     }
@@ -627,7 +695,7 @@ fun ClipIncomeApp() {
             load()
             return
         }
-        connected.forEach { syncPlatform(it) }
+        connected.forEach { syncPlatform(it, background = true) }
         load()
     }
 
@@ -638,7 +706,7 @@ fun ClipIncomeApp() {
             autoSyncDone = true
             Platforms.map { it.first }
                 .filter { prefs.getBoolean("connected_$it", false) }
-                .forEach { syncPlatform(it) }
+                .forEach { syncPlatform(it, background = true) }
         }
     }
 
@@ -808,7 +876,7 @@ fun ClipIncomeApp() {
                         "target" -> TargetScreen(d)
                         "akun" -> AkunScreen(webViews, syncing, syncStatus, connectedTick, { syncPlatform(it) }) { name ->
                             connectedTick++
-                            syncPlatform(name)
+                            syncPlatform(name, background = true)
                         }
                         "pengaturan" -> SettingsScreen(d, loading, error, data != null) { load() }
                         else -> LainnyaScreen { lainnyaPage = it }
@@ -853,7 +921,7 @@ fun ClipIncomeApp() {
                         lainnyaPage == "target" -> TargetScreen(d)
                         lainnyaPage == "akun" -> AkunScreen(webViews, syncing, syncStatus, connectedTick, { syncPlatform(it) }) { name ->
                             connectedTick++
-                            syncPlatform(name)
+                            syncPlatform(name, background = true)
                         }
                         lainnyaPage == "pengaturan" -> SettingsScreen(d, loading, error, data != null) { load() }
                         else -> LainnyaScreen { lainnyaPage = it }
@@ -867,6 +935,7 @@ fun ClipIncomeApp() {
         // (1dp terbukti 0 kartu di HP Rams v0.1.4). User melihat layar
         // loading, halaman analitik ter-render penuh di belakangnya.
         syncing.forEach { name ->
+            val showOverlay = !syncBackground
             AndroidView(
                 factory = { ctx ->
                     val wv = webViews[name] ?: makePlatformWebView(ctx)
@@ -877,19 +946,53 @@ fun ClipIncomeApp() {
                 modifier = Modifier.fillMaxSize(),
             )
             Column(
-                Modifier.fillMaxSize().background(Bg).padding(24.dp),
+                Modifier.fillMaxSize()
+                    .background(if (showOverlay) currentPalette.bg else Color.Transparent)
+                    .padding(24.dp),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                CircularProgressIndicator(color = Blue)
+              if (showOverlay) {
+                // Angka persen dianimasikan halus menuju target tahap,
+                // lalu merayap pelan di antara tahap (mentok 99%)
+                // supaya user tahu proses jalan; 100% hanya saat selesai.
+                var shown by remember(name) { mutableFloatStateOf(1f) }
+                LaunchedEffect(syncTarget) {
+                    val goal = syncTarget.toFloat()
+                    while (shown < goal) {
+                        shown = minOf(goal, shown + 1f)
+                        kotlinx.coroutines.delay(30)
+                    }
+                    val creepCap = minOf(99f, goal + 12f)
+                    while (syncTarget < 100 && shown < creepCap) {
+                        kotlinx.coroutines.delay(900)
+                        if (shown < creepCap) shown += 1f
+                    }
+                }
+                Text(
+                    "${shown.toInt()}%",
+                    fontSize = 56.sp, fontWeight = FontWeight.Bold, color = Blue,
+                )
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    Modifier.fillMaxWidth(0.8f).height(10.dp)
+                        .clip(RoundedCornerShape(5.dp)).background(CardWhite),
+                ) {
+                    Box(
+                        Modifier.fillMaxWidth(shown / 100f).height(10.dp)
+                            .clip(RoundedCornerShape(5.dp)).background(Blue),
+                    )
+                }
                 Spacer(Modifier.height(16.dp))
                 Text("Menyinkronkan $name…", fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
+                Text(syncStage, color = Muted, fontSize = 13.sp)
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    "Mengambil data dari sesi tersimpan (maks 80 detik). " +
-                        "Jangan tutup aplikasi.",
+                    "Mengambil data dari sesi tersimpan. Jangan tutup aplikasi.",
                     color = Muted, fontSize = 13.sp,
                 )
+              }
             }
         }
         // Indikator sinkron kecil, tidak mengganggu UI.
@@ -908,7 +1011,11 @@ fun ClipIncomeApp() {
                         Modifier.size(16.dp), color = Blue, strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))
                 }
-                Text(syncStatus ?: "", fontSize = 13.sp, color = Ink)
+                Text(
+                    if (syncing.isNotEmpty() && syncBackground)
+                        "Sinkron $syncTarget% • $syncStage"
+                    else syncStatus ?: "",
+                    fontSize = 13.sp, color = Ink)
             }
         }
         // Gerbang token menutupi seluruh aplikasi (termasuk tab bawah)

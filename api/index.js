@@ -134,6 +134,12 @@ module.exports = async (req, res) => {
       if (r.status >= 400) return send(res, 200, { ok: false, database_belum_siap: true, error: DB_BELUM_SIAP, video: row });
       return send(res, 200, { ok: true, video: row });
     }
+    if (route === 'crash' && req.method === 'GET') {
+      // Baca log crash/error user ini (buat diperbaiki FufUkAfa).
+      if (!dbReady()) return send(res, 200, { ok: false, rows: [] });
+      const r = await sb(`/rest/v1/pub_crash?user_id=eq.${user}&order=created_at.desc&limit=50`);
+      return send(res, 200, { ok: r.status < 400, rows: r.json || [] });
+    }
     if (route === 'crash' && req.method === 'POST') {
       // Report crash/error dari aplikasi. Aplikasi hanya tahu token user
       // + endpoint ini; kredensial database hanya di env Vercel.

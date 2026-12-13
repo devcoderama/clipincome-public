@@ -452,18 +452,25 @@ const val TOKEN_HUNT_JS = """
     while(s.length%4)s+='=';try{return atob(s);}catch(e){return '';}}
   function jwtOk(t){
     var parts=String(t).split('.'); if(parts.length!==3)return false;
+    return parts[0].length>5 && parts[1].length>10 && parts[2].length>5;
+  }
+  function jwtScore(t){
     try{
-      var o=JSON.parse(b64u(parts[1]));
-      if(o.exp && o.exp*1000<Date.now())return false;
-      if(o.role==='anon'||o.aud==='anon')return false;
-      return true;
-    }catch(e){return false;}
+      var o=JSON.parse(b64u(String(t).split('.')[1]));
+      var sc=0;
+      if(o.aud==='authenticated'||o.role==='authenticated')sc-=4;
+      if(o.exp && o.exp*1000>Date.now())sc-=2;
+      if(o.role==='anon'||o.aud==='anon')sc+=4;
+      if(o.typ==='access')sc-=4;
+      if(o.typ==='refresh')sc+=4;
+      return sc;
+    }catch(e){return 0;}
   }
   var found=[];
   function consider(t,src,prio){
     if(typeof t!=='string')return;
     var ms=t.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g)||[];
-    ms.forEach(function(m){ if(jwtOk(m))found.push({t:m,src:src,prio:prio}); });
+    ms.forEach(function(m){ if(jwtOk(m))found.push({t:m,src:src,prio:prio+jwtScore(m)}); });
   }
   function scanVal(v,src,prio){
     if(!v)return;
@@ -479,7 +486,7 @@ const val TOKEN_HUNT_JS = """
       })(o,0);
       var at=o.access_token||(o.currentSession&&o.currentSession.access_token)
         ||(o.session&&o.session.access_token);
-      if(at&&jwtOk(at))found.push({t:at,src:src+':access_token',prio:prio-2});
+      if(at&&jwtOk(at))found.push({t:at,src:src+':access_token',prio:prio-2+jwtScore(at)});
     }catch(e){}
   }
   try{
@@ -537,6 +544,9 @@ const val TOKEN_HUNT_JS = """
 data class ApiFetchResult(val result: ScrapeResult?, val errorText: String?)
 
 /** Panggil API platform native (tanpa CORS) memakai token sesi WebView. */
+const val CHROME_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
 fun fetchPlatformApi(platform: String, token: String?, cookieHeader: String?): ApiFetchResult {
     fun get(url: String, headers: Map<String, String>): Pair<Int, String> {
         val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
@@ -555,26 +565,81 @@ fun fetchPlatformApi(platform: String, token: String?, cookieHeader: String?): A
             if (token.isNullOrBlank()) {
                 return ApiFetchResult(null, "tahap token: access_token tidak ditemukan di storage/cookie sesi")
             }
-            val (code, body) = get(
-                "https://gateway.konten.com/api/tracked-videos?scope=self",
-                mapOf(
-                    "authorization" to "Bearer $token",
-                    "accept" to "application/json",
-                    "Referer" to "https://konten.com/",
-                ),
+            val hdrs = mapOf(
+                "authorization" to "Bearer $token",
+                "accept" to "application/json",
+                "origin" to "https://konten.com",
+                "Referer" to "https://konten.com/",
+                "User-Agent" to CHROME_UA,
             )
+            // 3 jalur API ditembak PARALEL: tracked-videos (per video),
+            // campaigns/joined-details (total per campaign),
+            // earnings/summary (payout). Selesai hitungan detik.
+            var joinedRes: Pair<Int, String>? = null
+            var earnRes: Pair<Int, String>? = null
+            val t1 = Thread { runCatching {
+                joinedRes = get(
+                    "https://gateway.konten.com/api/campaigns/joined-details", hdrs) } }
+            val t2 = Thread { runCatching {
+                earnRes = get(
+                    "https://gateway.konten.com/api/earnings/summary", hdrs) } }
+            t1.start(); t2.start()
+            val (code, body) = get(
+                "https://gateway.konten.com/api/tracked-videos?scope=self", hdrs)
+            t1.join(10_000); t2.join(10_000)
             if (code !in 200..299) {
-                ApiFetchResult(null, "tahap API konten.com: HTTP $code ${body.take(120)}")
+                ApiFetchResult(null, "tahap API konten.com: HTTP $code")
             } else {
                 val r = buildApiPayloadFromBody(platform, body)
-                if (r == null) ApiFetchResult(null, "tahap parse API konten.com: 0 video dari respons ${body.length} karakter")
-                else ApiFetchResult(r, null)
+                if (r == null) {
+                    ApiFetchResult(null, "tahap parse API konten.com: 0 video dari respons ${body.length} karakter")
+                } else {
+                    // Cek cepat + payout langsung API (detik, tanpa
+                    // scrape halaman earnings): joined-details buat
+                    // total per campaign, earnings/summary buat payout.
+                    var note = r.payoutText
+                    runCatching {
+                        val (jc, jb) = joinedRes ?: (0 to "")
+                        if (jc in 200..299) {
+                            val camps = org.json.JSONObject(jb)
+                                .optJSONArray("campaigns")
+                            if (camps != null) {
+                                var earned = 0L; var vids = 0
+                                for (i in 0 until camps.length()) {
+                                    val c = camps.optJSONObject(i) ?: continue
+                                    earned += c.optLong("my_total_earned")
+                                    vids += c.optInt("my_video_count")
+                                }
+                                note = "${camps.length()} campaign • $vids video" +
+                                    " • total Rp$earned"
+                            }
+                        }
+                    }
+                    runCatching {
+                        val (ec, eb) = earnRes ?: (0 to "")
+                        if (ec in 200..299) {
+                            val e = org.json.JSONObject(eb)
+                            val payout = org.json.JSONObject()
+                                .put("bisa_dicairkan", e.optLong("available"))
+                                .put("sedang_diproses", e.optLong("sedangDiproses"))
+                            r.payload.put("payout", payout)
+                            note = "Bisa dicairkan Rp${e.optLong("available")}" +
+                                " • Sedang diproses Rp${e.optLong("sedangDiproses")}" +
+                                (note?.let { " • $it" } ?: "")
+                        }
+                    }
+                    ApiFetchResult(
+                        ScrapeResult(r.payload, r.videoCount, note,
+                            r.loginWall, r.debugText), null)
+                }
             }
         } else {
             val headers = mutableMapOf(
                 "accept" to "application/json",
+                "content-type" to "application/json",
                 "x-app-platform" to "web",
                 "referer" to "https://app.ternakklip.com/history-video",
+                "User-Agent" to CHROME_UA,
             )
             if (!token.isNullOrBlank()) headers["authorization"] = "Bearer $token"
             if (!cookieHeader.isNullOrBlank()) headers["Cookie"] = cookieHeader
@@ -585,7 +650,7 @@ fun fetchPlatformApi(platform: String, token: String?, cookieHeader: String?): A
                 val (code, body) = get(
                     "https://app.ternakklip.com/api/v1/me/videos?page=$page&limit=15", headers)
                 if (code !in 200..299) {
-                    return ApiFetchResult(null, "tahap API Ternak Klip: HTTP $code ${body.take(120)}")
+                    return ApiFetchResult(null, "tahap API Ternak Klip: HTTP $code")
                 }
                 val root = org.json.JSONObject(body)
                 val data = root.optJSONArray("data") ?: org.json.JSONArray()
@@ -594,8 +659,40 @@ fun fetchPlatformApi(platform: String, token: String?, cookieHeader: String?): A
                 page++
             }
             val r = buildApiPayloadFromBody(platform, all.toString())
-            if (r == null) ApiFetchResult(null, "tahap parse API Ternak Klip: 0 video")
-            else ApiFetchResult(r, null)
+            if (r == null) {
+                ApiFetchResult(null, "tahap parse API Ternak Klip: 0 video")
+            } else {
+                // Ringkasan + earnings profil (saldo tidak ada di API;
+                // wallet_number tidak pernah ditampilkan/disimpan).
+                var note = r.payoutText
+                runCatching {
+                    val (sc, sb) = get(
+                        "https://app.ternakklip.com/api/v1/me/profile/summary", headers)
+                    if (sc in 200..299) {
+                        val d = org.json.JSONObject(sb).optJSONObject("data")
+                        if (d != null) note = "${d.optInt("total_videos")} video" +
+                            " • ${d.optLong("total_views")} views" +
+                            " • approval ${d.optString("approval_rate")}"
+                    }
+                }
+                runCatching {
+                    val (ec, eb) = get(
+                        "https://app.ternakklip.com/api/v1/me/profile/earnings", headers)
+                    if (ec in 200..299) {
+                        val days = org.json.JSONObject(eb).optJSONObject("data")
+                            ?.optJSONArray("data")
+                        if (days != null) {
+                            var total = 0L
+                            for (i in 0 until days.length())
+                                total += days.optJSONObject(i)?.optLong("amount") ?: 0
+                            if (total > 0) note = "Earnings Rp$total" +
+                                (note?.let { " • $it" } ?: "")
+                        }
+                    }
+                }
+                ApiFetchResult(ScrapeResult(r.payload, r.videoCount, note,
+                    r.loginWall, r.debugText), null)
+            }
         }
     } catch (e: Exception) {
         ApiFetchResult(null, "tahap API $platform: ${e.javaClass.simpleName} ${e.message}")
