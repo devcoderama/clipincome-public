@@ -113,6 +113,18 @@ module.exports = async (req, res) => {
         fetchedAt: new Date().toISOString(),
       });
     }
+    if (route === 'data' && req.method === 'DELETE') {
+      // Hapus semua data user ini (testing dari awal). Hanya baris
+      // milik token yang dipakai, tidak menyentuh user lain.
+      if (!dbReady()) return send(res, 200, { ok: false, database_belum_siap: true });
+      const tables = ['pub_reports', 'pub_channels', 'pub_payout', 'pub_targets', 'pub_crash'];
+      const hasil = {};
+      for (const t of tables) {
+        const r = await sb(`/rest/v1/${t}?user_id=eq.${user}`, { method: 'DELETE' });
+        hasil[t] = r.status;
+      }
+      return send(res, 200, { ok: Object.values(hasil).every(c => c < 400), hasil });
+    }
     if (route === 'targets' && req.method === 'POST') {
       if (!dbReady()) return send(res, 200, { ok: false, database_belum_siap: true });
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
