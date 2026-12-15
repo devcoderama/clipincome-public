@@ -674,6 +674,10 @@ private fun youtubeiPost(
                 JSONObject()
                     .put("clientName", "WEB")
                     .put("clientVersion", "2.20241201.00.00")
+                    // Locale Indonesia: tanpa hl/gl InnerTube mengembalikan
+                    // deskripsi terjemahan Inggris (Rams 15 Des 22:47 WIB).
+                    .put("hl", "id")
+                    .put("gl", "ID")
             )
         )
         .apply {
