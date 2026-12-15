@@ -600,7 +600,15 @@ const val TOKEN_HUNT_JS = """
     while(s.length%4)s+='=';try{return atob(s);}catch(e){return '';}}
   function jwtOk(t){
     var parts=String(t).split('.'); if(parts.length!==3)return false;
-    return parts[0].length>5 && parts[1].length>10 && parts[2].length>5;
+    if(!(parts[0].length>5 && parts[1].length>10 && parts[2].length>5))return false;
+    // Access token kedaluwarsa jangan dipilih: gateway pasti 401.
+    // Hunt diulang tiap detik, SPA yang refresh sesi akan menulis
+    // token baru ke storage dan hunt berikutnya menangkapnya.
+    try{
+      var o=JSON.parse(b64u(parts[1]));
+      if(o.exp && o.exp*1000<Date.now())return false;
+    }catch(e){}
+    return true;
   }
   function jwtScore(t){
     try{

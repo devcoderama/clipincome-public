@@ -470,6 +470,9 @@ fun ClipIncomeApp() {
         var payoutPhase = false
         var apiPhase = name == "konten.com" || name == "Ternak Klip"
         var apiStarted = false
+        var tokenTries = 0
+        var tokenHuntInFlight = false
+        var scrapePolls = 0
         var analyticResult: ScrapeResult? = null
         var lastDebug = "belum ada hasil scrape"
         var bestScrape: ScrapeResult? = null
@@ -567,31 +570,66 @@ fun ClipIncomeApp() {
             // WebView (cepat, tanpa baca halaman). Gagal/401 -> fallback
             // scraping halaman di bawah.
             if (apiPhase) {
-                if (apiStarted) return
-                apiStarted = true
+                if (apiStarted || tokenHuntInFlight) return
                 syncTarget = 30
                 syncStage = "Mengambil token sesi…"
-                // Tahap token maks 10 dtk: hunt token di storage/cookie
-                // sesi WebView; callback tidak balik = lanjut fallback.
-                var tokenDone = false
+                // Hunt token TIDAK boleh sekali tembak 300 ms sesudah
+                // loadUrl: halaman belum jadi (about:blank), localStorage
+                // kena SecurityError, token kosong, API pasti 401 dan
+                // sinkron jatuh ke scrape halaman ~45 dtk (nyangkut
+                // 70-80%). Ulangi hunt tiap 1 dtk maks 12x sampai token
+                // beneran ketemu di origin platform; SPA sekalian punya
+                // waktu refresh sesi kalau access token kedaluwarsa.
+                tokenHuntInFlight = true
+                tokenTries++
+                var huntCallbackDone = false
                 handler.postDelayed({
-                    if (!tokenDone && !finished) {
-                        tokenDone = true
-                        apiError = "tahap token: timeout 10 detik mengambil token sesi"
-                        apiPhase = false
-                        deadline = System.currentTimeMillis() + 45_000
-                        wv.loadUrl(url)
-                        handler.postDelayed({ poll() }, 4_000)
+                    if (!huntCallbackDone && !finished) {
+                        huntCallbackDone = true
+                        tokenHuntInFlight = false
+                        if (tokenTries < 12) {
+                            handler.postDelayed({ poll() }, 1_000)
+                        } else {
+                            apiError = "tahap token: callback hunt tidak balik"
+                            apiPhase = false
+                            deadline = System.currentTimeMillis() + 30_000
+                            wv.loadUrl(url)
+                            handler.postDelayed({ poll() }, 4_000)
+                        }
                     }
-                }, 10_000)
+                }, 3_500)
                 wv.evaluateJavascript(TOKEN_HUNT_JS) { raw ->
-                    if (tokenDone || finished) return@evaluateJavascript
-                    tokenDone = true
+                    if (huntCallbackDone || finished) return@evaluateJavascript
+                    huntCallbackDone = true
+                    tokenHuntInFlight = false
                     val hunt = runCatching {
                         org.json.JSONObject(
                             org.json.JSONArray("[$raw]").getString(0))
                     }.getOrNull()
-                    val token = hunt?.optString("token")?.ifBlank { null }
+                    // optString("token") pada JSON null menghasilkan teks
+                    // "null" yang lolos ifBlank lalu terkirim sebagai
+                    // Bearer null -> 401. Cek isNull eksplisit.
+                    val token = if (hunt == null || hunt.isNull("token")) null
+                        else hunt.optString("token")
+                            .takeIf { it.isNotBlank() && it != "null" }
+                    val href = hunt?.optString("href") ?: ""
+                    val hostOk = if (name == "konten.com")
+                        href.contains("konten.com")
+                    else href.contains("ternakklip.com")
+                    if (token == null || !hostOk) {
+                        if (tokenTries < 12) {
+                            handler.postDelayed({ poll() }, 1_000)
+                            return@evaluateJavascript
+                        }
+                        apiError = "tahap token: access_token tidak ditemukan " +
+                            "sesudah $tokenTries percobaan (href: $href)"
+                        apiPhase = false
+                        deadline = System.currentTimeMillis() + 30_000
+                        wv.loadUrl(url)
+                        handler.postDelayed({ poll() }, 4_000)
+                        return@evaluateJavascript
+                    }
+                    apiStarted = true
                     val huntDebug = hunt?.optJSONObject("debug")?.toString() ?: "tanpa debug"
                     val cookieHeader = android.webkit.CookieManager.getInstance()
                         .getCookie(url)
@@ -615,7 +653,7 @@ fun ClipIncomeApp() {
                                     apiError = (fetched.errorText ?: "API gagal") +
                                         " (token: $huntDebug)"
                                     apiPhase = false
-                                    deadline = System.currentTimeMillis() + 45_000
+                                    deadline = System.currentTimeMillis() + 30_000
                                     wv.loadUrl(url)
                                     handler.postDelayed({ poll() }, 4_000)
                                 }
@@ -626,7 +664,10 @@ fun ClipIncomeApp() {
                 return
             }
             if (!payoutPhase) {
-                syncTarget = maxOf(syncTarget, 65)
+                // Target naik bertahap per poll biar persen tidak
+                // diam di satu angka selama scrape halaman.
+                scrapePolls++
+                syncTarget = maxOf(syncTarget, minOf(74, 64 + scrapePolls))
                 syncStage = "Membaca halaman…"
             }
             // Scroll bertahap memicu lazy-load kartu di bawah fold.
@@ -673,7 +714,7 @@ fun ClipIncomeApp() {
                             if (result.videoCount > (bestScrape?.videoCount ?: 0)) {
                                 bestScrape = result; stablePolls = 0
                             } else stablePolls++
-                            stablePolls < 2
+                            stablePolls < 1
                         } -> handler.postDelayed({ poll() }, 2_000)
                     !payoutPhase && result != null &&
                         (result.videoCount > 0 || result.payoutText != null) -> {
@@ -742,16 +783,11 @@ fun ClipIncomeApp() {
         load()
     }
 
-    // Auto-sinkron saat aplikasi dibuka (platform sudah tersambung).
-    var autoSyncDone by remember { mutableStateOf(false) }
-    LaunchedEffect(tokenValid) {
-        if (tokenValid == true && !autoSyncDone) {
-            autoSyncDone = true
-            Platforms.map { it.first }
-                .filter { prefs.getBoolean("connected_$it", false) }
-                .forEach { syncPlatform(it, background = true) }
-        }
-    }
+    // Buka aplikasi = baca database saja (load() di atas, cepat).
+    // Sinkron konten.com/Ternak Klip HANYA saat user klik tombol
+    // refresh (syncAllConnected) atau tombol Sinkron per platform —
+    // perintah Rams 15 Des 2026, auto-sinkron saat buka dihapus
+    // karena loading-nya lama/nyangkut di 70-80%.
 
     // Edge-to-edge: bar sistem transparan mengikuti tema/wallpaper,
     // ikon bar terang/gelap sesuai tema.
