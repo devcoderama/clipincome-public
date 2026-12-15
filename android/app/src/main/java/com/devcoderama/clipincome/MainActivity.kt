@@ -18,6 +18,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -324,11 +326,29 @@ fun ClipIncomeApp() {
     fun load() {
         loading = true
         error = null
+        // Tampilkan data cache terakhir dulu (bila ada) sambil fetch
+        // data terbaru di background — UI tidak menunggu jaringan.
+        if (data == null) {
+            val prefs0 = context.getSharedPreferences(
+                "clipincome", android.content.Context.MODE_PRIVATE)
+            val cached = prefs0.getString("data_cache_json", null)
+            if (!cached.isNullOrBlank() &&
+                !prefs0.getString("api_token", "").isNullOrBlank()
+            ) {
+                runCatching { data = Api.parse(cached) }
+            }
+        }
         Thread {
             try {
                 Api.token = context.getSharedPreferences("clipincome", android.content.Context.MODE_PRIVATE).getString("api_token", "") ?: ""
                 if (Api.token.isBlank()) throw TokenInvalidException()
                 val fetched = Api.fetch()
+                // Simpan body terakhir buat cache tampilan berikutnya.
+                Api.lastRawBody?.let { raw ->
+                    context.getSharedPreferences("clipincome",
+                        android.content.Context.MODE_PRIVATE)
+                        .edit().putString("data_cache_json", raw).apply()
+                }
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     // Target dari database per user menimpa cache lokal.
                     fetched.targetsJson?.let { tj ->
@@ -362,6 +382,9 @@ fun ClipIncomeApp() {
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     loading = false
                     data = null
+                    context.getSharedPreferences("clipincome",
+                        android.content.Context.MODE_PRIVATE)
+                        .edit().remove("data_cache_json").apply()
                     tokenValid = false
                     // Token kosong = belum diisi, bukan "salah".
                     tokenError = if (blank) null else "Token akses salah"
@@ -400,7 +423,9 @@ fun ClipIncomeApp() {
     // mentok 99% sampai benar-benar selesai lalu 100%.
     var syncTarget by remember { mutableIntStateOf(0) }
     var syncStage by remember { mutableStateOf("") }
-    var syncBackground by remember { mutableStateOf(false) }
+    var syncBackground by remember { mutableStateOf(true) }
+    // Sinkron gagal terakhir (platform + pesan) buat banner + coba lagi.
+    var syncFailed by remember { mutableStateOf<Pair<String, String>?>(null) }
     var connectedTick by remember { mutableIntStateOf(0) }
     // Referensi maju: finishSync (antrean) memanggil syncPlatform yang
     // didefinisikan sesudahnya.
@@ -409,6 +434,7 @@ fun ClipIncomeApp() {
     fun finishSync(name: String, msg: String, ok: Boolean) {
         syncing = syncing - name
         syncStatus = msg
+        syncFailed = if (ok) null else name to msg
         if (ok) load()
         // Antrean: satu platform sekali jalan supaya WebView sinkron
         // selalu ukuran layar nyata (tidak bertumpuk/rebutan parent).
@@ -419,14 +445,18 @@ fun ClipIncomeApp() {
         }
     }
 
-    fun syncPlatform(name: String, background: Boolean = false) {
+    // Sinkron selalu di background: UI tetap bisa dipakai, progres
+    // tampil sebagai banner animasi loading di bawah, bukan overlay
+    // layar penuh yang memblokir.
+    fun syncPlatform(name: String, background: Boolean = true) {
         if (name in syncing || name in syncQueue) return
         if (syncing.isNotEmpty()) {
             syncQueue = syncQueue + name
             return
         }
         val url = Platforms.first { it.first == name }.second
-        syncBackground = background
+        syncBackground = true
+        syncFailed = null
         syncing = syncing + name
         syncTarget = 5
         syncStage = "Menyiapkan sesi…"
@@ -902,7 +932,12 @@ fun ClipIncomeApp() {
                 ) {
                     CircularProgressIndicator(color = Blue)
                     Spacer(Modifier.height(12.dp))
-                    Text("Memuat penghasilan clipping…", color = Muted)
+                    Text("Mengambil data konten.com…", color = Muted)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Data terakhir tampil begitu selesai diambil.",
+                        color = Muted, fontSize = 12.sp,
+                    )
                 }
                 error != null && data == null -> Column(
                     Modifier
@@ -943,94 +978,145 @@ fun ClipIncomeApp() {
             }
         }
     }
-        // WebView sinkron UKURAN LAYAR NYATA di belakang overlay loading
-        // buram: SPA butuh viewport sungguhan untuk me-render kartu lazy
-        // (1dp terbukti 0 kartu di HP Rams v0.1.4). User melihat layar
-        // loading, halaman analitik ter-render penuh di belakangnya.
+        // WebView sinkron UKURAN LAYAR NYATA tapi transparan (alpha 0)
+        // di background: SPA butuh viewport sungguhan untuk me-render
+        // kartu lazy (1dp terbukti 0 kartu di HP Rams v0.1.4), tapi UI
+        // aplikasi tetap tampil + bisa dipakai selama sinkron jalan.
         syncing.forEach { name ->
-            val showOverlay = !syncBackground
             AndroidView(
                 factory = { ctx ->
                     val wv = webViews[name] ?: makePlatformWebView(ctx)
                         .also { webViews[name] = it }
                     (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                    // Transparan + tidak menangkap sentuhan: UI di
+                    // belakangnya tetap bisa dipakai selama sinkron.
+                    wv.alpha = 0f
+                    wv.isClickable = false
+                    wv.isFocusable = false
                     wv
+                },
+                update = {
+                    it.alpha = 0f
+                    it.isClickable = false
+                    it.isFocusable = false
                 },
                 modifier = Modifier.fillMaxSize(),
             )
-            Column(
-                Modifier.fillMaxSize()
-                    .background(if (showOverlay) currentPalette.bg else Color.Transparent)
-                    .padding(24.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-              if (showOverlay) {
-                // Angka persen dianimasikan halus menuju target tahap,
-                // lalu merayap pelan di antara tahap (mentok 99%)
-                // supaya user tahu proses jalan; 100% hanya saat selesai.
-                var shown by remember(name) { mutableFloatStateOf(1f) }
-                LaunchedEffect(syncTarget) {
-                    val goal = syncTarget.toFloat()
-                    while (shown < goal) {
-                        shown = minOf(goal, shown + 1f)
-                        kotlinx.coroutines.delay(30)
-                    }
-                    val creepCap = minOf(99f, goal + 12f)
-                    while (syncTarget < 100 && shown < creepCap) {
-                        kotlinx.coroutines.delay(900)
-                        if (shown < creepCap) shown += 1f
-                    }
-                }
-                Text(
-                    "${shown.toInt()}%",
-                    fontSize = 56.sp, fontWeight = FontWeight.Bold, color = Blue,
-                )
-                Spacer(Modifier.height(12.dp))
-                Box(
-                    Modifier.fillMaxWidth(0.8f).height(10.dp)
-                        .clip(RoundedCornerShape(5.dp)).background(CardWhite),
-                ) {
-                    Box(
-                        Modifier.fillMaxWidth(shown / 100f).height(10.dp)
-                            .clip(RoundedCornerShape(5.dp)).background(Blue),
-                    )
-                }
-                Spacer(Modifier.height(16.dp))
-                Text("Menyinkronkan $name…", fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(8.dp))
-                Text(syncStage, color = Muted, fontSize = 13.sp)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Mengambil data dari sesi tersimpan. Jangan tutup aplikasi.",
-                    color = Muted, fontSize = 13.sp,
-                )
-              }
-            }
         }
-        // Indikator sinkron kecil, tidak mengganggu UI.
-        if (syncing.isNotEmpty() || syncStatus != null) {
+        // Banner loading background: animasi spinner + bar progres +
+        // teks tahap. Data lama/cache tetap tampil di belakangnya.
+        // Gagal: pesan jelas + tombol Coba lagi, bukan diam.
+        val bannerSyncing = syncing.firstOrNull()
+        if (bannerSyncing != null || syncFailed != null ||
+            (loading && data != null) || (error != null && data != null)
+        ) {
+            Column(
+                Modifier.align(Alignment.BottomCenter)
+                    .padding(bottom = 84.dp, start = 16.dp, end = 16.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(CardWhite)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                when {
+                    bannerSyncing != null -> {
+                        // Persen dianimasikan halus menuju target tahap,
+                        // merayap di antara tahap (mentok 99%).
+                        var shown by remember(bannerSyncing) {
+                            mutableFloatStateOf(1f)
+                        }
+                        LaunchedEffect(syncTarget, bannerSyncing) {
+                            val goal = syncTarget.toFloat()
+                            while (shown < goal) {
+                                shown = minOf(goal, shown + 1f)
+                                kotlinx.coroutines.delay(30)
+                            }
+                            val creepCap = minOf(99f, goal + 12f)
+                            while (syncTarget < 100 && shown < creepCap) {
+                                kotlinx.coroutines.delay(900)
+                                if (shown < creepCap) shown += 1f
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                Modifier.size(20.dp), color = Blue,
+                                strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Mengambil data $bannerSyncing… ${shown.toInt()}%",
+                                    fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                                )
+                                Text(
+                                    syncStage.ifBlank { "Menyinkronkan di background…" },
+                                    color = Muted, fontSize = 12.sp,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { shown / 100f },
+                            modifier = Modifier.fillMaxWidth().height(8.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = Blue,
+                            trackColor = Blue.copy(alpha = 0.15f),
+                        )
+                    }
+                    syncFailed != null -> {
+                        Text(
+                            syncFailed!!.second,
+                            fontSize = 13.sp, color = Ink,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { syncPlatform(syncFailed!!.first) }) {
+                                Text("Coba lagi")
+                            }
+                            TextButton(onClick = {
+                                syncFailed = null
+                                syncStatus = null
+                            }) { Text("Tutup") }
+                        }
+                    }
+                    error != null && data != null -> {
+                        Text(
+                            "Gagal mengambil data terbaru: $error",
+                            fontSize = 13.sp, color = Ink,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { load() }) { Text("Coba lagi") }
+                            TextButton(onClick = { error = null }) {
+                                Text("Tutup")
+                            }
+                        }
+                    }
+                    else -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(
+                            Modifier.size(20.dp), color = Blue,
+                            strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "Mengambil data terbaru…",
+                            fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                        )
+                    }
+                }
+            }
+        } else if (syncStatus != null) {
             Row(
                 Modifier.align(Alignment.BottomCenter)
                     .padding(bottom = 84.dp, start = 16.dp, end = 16.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(CardWhite)
-                    .clickable { if (syncing.isEmpty()) syncStatus = null }
+                    .clickable { syncStatus = null }
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (syncing.isNotEmpty()) {
-                    CircularProgressIndicator(
-                        Modifier.size(16.dp), color = Blue, strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
-                }
-                Text(
-                    if (syncing.isNotEmpty() && syncBackground)
-                        "Sinkron $syncTarget% • $syncStage"
-                    else syncStatus ?: "",
-                    fontSize = 13.sp, color = Ink)
+                Text(syncStatus ?: "", fontSize = 13.sp, color = Ink)
             }
         }
+
         // Gerbang token menutupi seluruh aplikasi (termasuk tab bawah)
         // sampai token terverifikasi benar oleh API.
         if (tokenValid != true) {
@@ -1602,7 +1688,10 @@ private fun PendingProgress(row: ReportRow, ytViews: Long?) {
 }
 
 @Composable
-private fun VideoThumbnail(row: ReportRow) {
+private fun VideoThumbnail(
+    row: ReportRow,
+    modifier: Modifier = Modifier.size(width = 54.dp, height = 72.dp),
+) {
     // Thumbnail video: ytimg dari video_id, cadangan emoji campaign.
     var bitmap by remember(row.videoId) {
         mutableStateOf<android.graphics.Bitmap?>(null)
@@ -1611,13 +1700,13 @@ private fun VideoThumbnail(row: ReportRow) {
         val id = row.videoId ?: return@LaunchedEffect
         bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
-                java.net.URL(row.thumbnailUrl.ifBlank { "https://i.ytimg.com/vi/$id/hqdefault.jpg" })
+                java.net.URL(row.thumbnailUrl.ifBlank { thumbnailUrl(id) })
                     .openStream().use { android.graphics.BitmapFactory.decodeStream(it) }
             }.getOrNull()
         }
     }
     Box(
-        Modifier.size(width = 54.dp, height = 72.dp)
+        modifier
             .clip(RoundedCornerShape(10.dp))
             .background(Blue.copy(alpha = 0.12f)),
         contentAlignment = Alignment.Center,
@@ -1636,54 +1725,361 @@ private fun VideoThumbnail(row: ReportRow) {
     }
 }
 
+/** Bitmap dari URL lazy; null selama loading/gagal. */
+@Composable
+private fun rememberBitmap(url: String?): android.graphics.Bitmap? {
+    var bitmap by remember(url) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(url) {
+        if (url.isNullOrBlank()) return@LaunchedEffect
+        bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                java.net.URL(url).openStream()
+                    .use { android.graphics.BitmapFactory.decodeStream(it) }
+            }.getOrNull()
+        }
+    }
+    return bitmap
+}
+
+/** Detail video lazy per videoId (cache di data.kt); null selama loading/gagal. */
+@Composable
+private fun rememberVideoDetail(videoId: String?): Pair<VideoDetail?, Boolean> {
+    var detail by remember(videoId) { mutableStateOf<VideoDetail?>(null) }
+    var loading by remember(videoId) { mutableStateOf(videoId != null) }
+    LaunchedEffect(videoId) {
+        if (videoId == null) {
+            loading = false
+            return@LaunchedEffect
+        }
+        Thread {
+            val fetched = runCatching { fetchVideoDetail(videoId) }.getOrNull()
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                detail = fetched
+                loading = false
+            }
+        }.start()
+    }
+    return detail to loading
+}
+
+/** Komentar video lazy per videoId; null selama loading/gagal. */
+@Composable
+private fun rememberVideoComments(videoId: String?): Pair<List<VideoComment>?, Boolean> {
+    var comments by remember(videoId) { mutableStateOf<List<VideoComment>?>(null) }
+    var loading by remember(videoId) { mutableStateOf(videoId != null) }
+    LaunchedEffect(videoId) {
+        if (videoId == null) {
+            loading = false
+            return@LaunchedEffect
+        }
+        Thread {
+            val fetched = runCatching { fetchVideoComments(videoId) }.getOrNull()
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                comments = fetched
+                loading = false
+            }
+        }.start()
+    }
+    return comments to loading
+}
+
+/**
+ * Satu baris komentar: avatar, penulis (+badge Channel), waktu, teks,
+ * like/reply. Balasan (isReply) avatarnya lebih kecil; indent diatur
+ * pemanggil supaya menjorok di bawah komentar induk.
+ */
+@Composable
+private fun CommentRow(comment: VideoComment, isReply: Boolean = false) {
+    val bitmap = rememberBitmap(comment.avatarUrl)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = if (isReply) 6.dp else 8.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Box(
+            Modifier
+                .size(if (isReply) 24.dp else 32.dp)
+                .clip(CircleShape)
+                .background(Blue.copy(alpha = 0.15f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(
+                    comment.author.trim().removePrefix("@")
+                        .firstOrNull()?.uppercase() ?: "?",
+                    color = Blue,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                )
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    comment.author,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (comment.isCreator) {
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Blue.copy(alpha = 0.15f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            "Channel",
+                            color = Blue,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+                if (comment.publishedTime.isNotBlank()) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(comment.publishedTime, color = Muted, fontSize = 11.sp)
+                }
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(comment.text, fontSize = 13.sp)
+            val meta = listOfNotNull(
+                comment.likeText?.let { "👍 $it" },
+                if (isReply) null else comment.replyText?.let { "💬 $it" },
+            )
+            if (meta.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(meta.joinToString("  •  "), color = Muted, fontSize = 11.sp)
+            }
+        }
+    }
+}
+
+/**
+ * Popup detail video seperti ClipIncome private: thumbnail, avatar +
+ * channel, judul, deskripsi, hashtag, tag, komentar + reply bersarang.
+ * Detail diambil dari InnerTube di background; selama loading judul +
+ * thumbnail dari data laporan tetap tampil.
+ */
 @Composable
 private fun VideoDetailDialog(row: ReportRow, onDismiss: () -> Unit) {
     val context = LocalContext.current
-    val hashtags = Regex("#[\\p{L}\\p{N}_]+").findAll(row.description)
-        .map { it.value }.distinct().toList()
+    val (detail, loading) = rememberVideoDetail(row.videoId)
+    val description = detail?.description?.ifBlank { null }
+        ?: row.description.ifBlank { null }
+    val hashtags = detail?.hashtags?.takeIf { it.isNotEmpty() }
+        ?: Regex("#[\\p{L}\\p{N}_]+").findAll(description ?: "")
+            .map { it.value }.distinct().toList()
+    val avatarBitmap = rememberBitmap(detail?.avatarUrl)
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(row.title.ifBlank { row.campaign }, fontWeight = FontWeight.Bold) },
+        confirmButton = {
+            if (row.videoUrl.isNotBlank()) {
+                Button(onClick = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(row.videoUrl))
+                        )
+                    }
+                }) { Text("Buka di YouTube") }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Tutup") }
+        },
+        title = null,
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                VideoThumbnail(
+                    row,
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f),
+                )
+                Spacer(Modifier.height(12.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    VideoThumbnail(row)
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text("${row.channel} • ${shortCampaign(row.campaign)}",
-                            color = Muted, fontSize = 13.sp)
-                        Text("${formatCount(row.views?.toLong())} views • ${row.status}",
-                            color = Muted, fontSize = 13.sp)
-                        if ((row.estPayout ?: 0) > 0) {
-                            Text("+" + formatRupiah(row.estPayout ?: 0),
-                                color = Green, fontWeight = FontWeight.Bold)
+                    Box(
+                        Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(Blue.copy(alpha = 0.15f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (avatarBitmap != null) {
+                            Image(
+                                bitmap = avatarBitmap.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Text(
+                                row.channel.trim().removePrefix("@")
+                                    .firstOrNull()?.uppercase() ?: "?",
+                                color = Blue,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp,
+                            )
                         }
                     }
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            detail?.channelTitle?.ifBlank { null } ?: row.channel,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            "${shortCampaign(row.campaign)} • ${formatUploadDateTime(row)}",
+                            color = Muted,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    StatusChip(row.status)
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    row.title.ifBlank { row.campaign },
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                )
+                val metaLine = listOfNotNull(
+                    row.views?.let { "${formatCount(it.toLong())} views" },
+                    (row.estPayout ?: 0).takeIf { it > 0 }
+                        ?.let { "+" + formatRupiah(it) },
+                    row.payoutDate?.let { "cair ${formatDateShort(it)}" },
+                )
+                if (metaLine.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        metaLine.joinToString(" • "),
+                        color = Muted, fontSize = 13.sp,
+                    )
                 }
                 if (row.isPending) PendingProgress(row, null)
                 Spacer(Modifier.height(12.dp))
-                Text("Deskripsi", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                Text(row.description.ifBlank { "Belum ada deskripsi — sinkron ulang buat mengambilnya." },
-                    color = Muted, fontSize = 13.sp)
-                Spacer(Modifier.height(12.dp))
-                Text("Hashtag", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                Text(if (hashtags.isEmpty()) "-" else hashtags.joinToString(" "),
-                    color = Blue, fontSize = 13.sp)
-                Spacer(Modifier.height(12.dp))
-                Text("Tag", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                Text((hashtags.map { it.removePrefix("#") } +
-                    listOf(shortCampaign(row.campaign))).distinct().joinToString(", "),
-                    color = Muted, fontSize = 13.sp)
+                when {
+                    loading && description == null ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                Modifier.size(18.dp), color = Blue,
+                                strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "Memuat detail video…",
+                                color = Muted, fontSize = 13.sp,
+                            )
+                        }
+                    description != null -> {
+                        Text(
+                            "Deskripsi",
+                            fontWeight = FontWeight.Bold, fontSize = 13.sp,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(description, fontSize = 13.sp)
+                    }
+                    row.videoId == null -> Text(
+                        "Deskripsi belum ada — sinkron ulang buat mengambilnya.",
+                        color = Muted, fontSize = 13.sp,
+                    )
+                    else -> Text(
+                        "Detail gagal dimuat. Judul dan thumbnail tetap bisa " +
+                            "dibuka lewat tombol Buka di YouTube.",
+                        color = Muted, fontSize = 13.sp,
+                    )
+                }
+                if (hashtags.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Hashtag",
+                        fontWeight = FontWeight.Bold, fontSize = 13.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        hashtags.joinToString(" "),
+                        color = Blue, fontSize = 13.sp,
+                    )
+                }
+                // Tag dari keywords InnerTube player; kosong (bot-check /
+                // video memang tanpa tag) -> bagian tag disembunyikan,
+                // hashtag di atas tetap tampil.
+                val displayTags = detail?.tags
+                    ?.joinToString(", ")?.takeIf { it.isNotBlank() }
+                if (displayTags != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Tag",
+                        fontWeight = FontWeight.Bold, fontSize = 13.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(displayTags, color = Muted, fontSize = 13.sp)
+                }
+                if (row.videoId != null) {
+                    Spacer(Modifier.height(16.dp))
+                    val (comments, commentsLoading) =
+                        rememberVideoComments(row.videoId)
+                    Text(
+                        "Komentar" + if (!comments.isNullOrEmpty()) {
+                            " (${comments.size})"
+                        } else {
+                            ""
+                        },
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    when {
+                        commentsLoading ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(
+                                    Modifier.size(16.dp), color = Blue,
+                                    strokeWidth = 2.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    "Memuat komentar…",
+                                    color = Muted, fontSize = 13.sp,
+                                )
+                            }
+                        comments == null -> Text(
+                            "Komentar gagal dimuat.",
+                            color = Muted, fontSize = 13.sp,
+                        )
+                        comments.isEmpty() -> Text(
+                            "Belum ada komentar.",
+                            color = Muted, fontSize = 13.sp,
+                        )
+                        else -> comments.forEach { comment ->
+                            CommentRow(comment)
+                            comment.replies.forEach { reply ->
+                                Box(Modifier.padding(start = 40.dp)) {
+                                    CommentRow(reply, isReply = true)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         },
-        confirmButton = {
-            Button(onClick = {
-                runCatching {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(row.videoUrl)))
-                }
-            }) { Text("Buka di YouTube") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Tutup") } },
     )
 }
 
@@ -1975,7 +2371,11 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
     val totals = data.approved.groupBy { it.channel }
         .mapValues { (_, rows) -> rows.sumOf { it.estPayout ?: 0 } }
     val pendingByChannel = data.pending.groupBy { it.channel }
-    val names = (data.channels.map { it.name } + totals.keys + pendingByChannel.keys).distinct()
+    // Semua channel dari laporan tampil (termasuk yang videonya baru
+    // Belum Submit/Rejected atau channel-nya fallback) — dulu hanya
+    // approved+pending, channel lain tidak muncul di daftar.
+    val names = (data.channels.map { it.name } +
+        data.reports.map { it.channel }).distinct()
         .sortedByDescending { totals[it] ?: 0 }
     LazyColumn(Modifier.padding(horizontal = 18.dp)) {
         item {
@@ -2007,7 +2407,8 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            data.channelNameOf(name) + " • @" +
+                            if (name == CHANNEL_TIDAK_DIKETAHUI) name
+                            else data.channelNameOf(name) + " • @" +
                                 name.removePrefix("@"),
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -2859,6 +3260,11 @@ private fun AkunScreen(
                             .also { webViews[name] = it }
                         (wv.parent as? android.view.ViewGroup)?.removeView(wv)
                         wv.apply {
+                            // WebView yang sama dipakai sinkron background
+                            // (alpha 0): login manual harus terlihat lagi.
+                            alpha = 1f
+                            isClickable = true
+                            isFocusable = true
                             webViewClient = object : android.webkit.WebViewClient() {
                                 private fun check(u: String?) {
                                     if (autoCloseOnLogin && isLoginSuccess(name, u)) {

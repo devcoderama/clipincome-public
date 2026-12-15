@@ -104,8 +104,15 @@ module.exports = async (req, res) => {
           };
         }
       }
-      const cleanReports = (reports.json || []).filter(r =>
-        r.channel && String(r.channel).trim() && String(r.channel).trim().toLowerCase() !== 'null');
+      // Video tanpa nama channel tetap dikirim dengan fallback —
+      // dulu baris seperti ini dibuang di sini (dan di aplikasi),
+      // jadi channel yang sudah submit campaign tidak muncul.
+      const cleanReports = (reports.json || []).map(r => ({
+        ...r,
+        channel: (r.channel && String(r.channel).trim() &&
+          String(r.channel).trim().toLowerCase() !== 'null')
+          ? r.channel : 'Channel tidak diketahui',
+      }));
       return send(res, 200, {
         user, reports: cleanReports, channels: channels.json || [],
         payout: (payout.json || [])[0] || null, ytViews, channelInfo,
@@ -137,7 +144,14 @@ module.exports = async (req, res) => {
       if (!dbReady()) return send(res, 200, { ok: false, saved: 0, database_belum_siap: true, error: DB_BELUM_SIAP });
       // Hasil scraping sesi user di aplikasi (konten.com/whop/ternak).
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
-      const rawRows = (body.reports || []).slice(0, 200).map(r => ({ ...r, user_id: user }));
+      const rawRows = (body.reports || []).slice(0, 200).map(r => ({
+        ...r, user_id: user,
+        // Channel kosong diisi fallback, jangan sampai baris video
+        // yang sudah di-submit hilang dari aplikasi.
+        channel: (r.channel && String(r.channel).trim() &&
+          String(r.channel).trim().toLowerCase() !== 'null')
+          ? r.channel : 'Channel tidak diketahui',
+      }));
       // PostgREST bulk upsert menolak baris dengan set kunci berbeda
       // (PGRST102) — samakan kunci semua baris, yang kosong diisi null.
       const allKeys = [...new Set(rawRows.flatMap(r => Object.keys(r)))];
@@ -157,14 +171,10 @@ module.exports = async (req, res) => {
         if (r.status >= 400) return send(res, 200, { ok: false, saved: 0, database_belum_siap: true, error: DB_BELUM_SIAP, detail: String(r.text || '').slice(0, 200) });
         saved = rows.length;
       }
-      // Bersihkan baris lama hasil scrape tanpa channel/judul
-      // (channel null/kosong) untuk platform ini supaya tidak
-      // nyangkut sebagai channel 'null' di aplikasi.
-      if (body.platform) {
-        const plat = encodeURIComponent(body.platform);
-        await sb(`/rest/v1/pub_reports?user_id=eq.${user}&platform=eq.${plat}&or=(channel.is.null,channel.eq.,channel.eq.null)`,
-          { method: 'DELETE' });
-      }
+      // Baris tanpa channel TIDAK dihapus lagi: itu video yang sudah
+      // di-submit tapi nama channel-nya tidak terbaca dari API
+      // platform; sekarang channel-nya diisi fallback di atas dan
+      // tetap tampil di aplikasi.
       if (body.payout) {
         const pr = await sb('/rest/v1/pub_payout?on_conflict=user_id',
           { method: 'POST', body: JSON.stringify({ ...body.payout, user_id: user }) });

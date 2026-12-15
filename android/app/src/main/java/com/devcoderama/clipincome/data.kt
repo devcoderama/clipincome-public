@@ -1,6 +1,7 @@
 package com.devcoderama.clipincome
 
 import org.json.JSONArray
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.LocalDate
@@ -142,9 +143,25 @@ data class ClipData(
 /** Token akses ditolak API (HTTP 401) — aplikasi dikunci di halaman token. */
 class TokenInvalidException : Exception("Token akses salah")
 
+/** Fallback nama channel: video submit tanpa channel tidak boleh hilang. */
+const val CHANNEL_TIDAK_DIKETAHUI = "Channel tidak diketahui"
+
+fun channelOrFallback(raw: String?): String {
+    val c = raw?.trim().orEmpty()
+    return if (c.isBlank() || c == "-" || c.equals("null", ignoreCase = true)) {
+        CHANNEL_TIDAK_DIKETAHUI
+    } else {
+        c
+    }
+}
+
 object Api {
     /** Token akses user (diisi dari Pengaturan, disimpan lokal di HP). */
     var token: String = ""
+
+    /** Body mentah /api/data terakhir, buat cache tampilan saat dibuka lagi. */
+    var lastRawBody: String? = null
+        private set
 
     fun fetch(): ClipData {
         check(BuildConfig.API_URL.isNotBlank()) { "API_URL belum disuntikkan saat build" }
@@ -161,6 +178,12 @@ object Api {
         conn.disconnect()
         if (code == 401) throw TokenInvalidException()
         check(code in 200..299) { "API HTTP $code" }
+        lastRawBody = body
+        return parse(body)
+    }
+
+    /** Parse body /api/data (juga dipakai buat cache data terakhir). */
+    fun parse(body: String): ClipData {
         val root = org.json.JSONObject(body)
         val reportsJson = root.optJSONArray("reports") ?: JSONArray()
         val channelsJson = root.optJSONArray("channels") ?: JSONArray()
@@ -172,7 +195,7 @@ object Api {
                     campaign = o.optString("campaign").ifBlank { "-" },
                     platform = o.optString("platform"),
                     aiName = o.optString("ai_name"),
-                    channel = o.optString("channel").ifBlank { "-" },
+                    channel = channelOrFallback(o.optString("channel")),
                     title = o.optString("title"),
                     videoUrl = o.optString("video_url"),
                     views = o.optString("views").toIntOrNull(),
@@ -213,11 +236,10 @@ object Api {
             PayoutStatus(it, payoutObj.optString("sedang_diproses").toLongOrNull(),
                 payoutObj.optString("bulan_ini").toLongOrNull())
         }
-        // Baris lama tanpa channel (scrape gagal) jangan ditampilkan.
-        val cleanReports = reports.filter {
-            it.channel.isNotBlank() && it.channel != "-" &&
-                !it.channel.equals("null", ignoreCase = true)
-        }
+        // Video tanpa nama channel tetap ditampilkan dengan fallback
+        // "Channel tidak diketahui" — dulu baris seperti ini dibuang di
+        // sini + di API, jadi channel yang sudah submit tidak muncul.
+        val cleanReports = reports
         val infoObj = root.optJSONObject("channelInfo")
         val channelInfo = buildMap {
             infoObj?.keys()?.forEach { k ->
@@ -463,4 +485,367 @@ object CrashReporter {
         }
         flush(context)
     }
+}
+
+/** Detail video YouTube buat popup: deskripsi, hashtag, tag, avatar channel. */
+data class VideoDetail(
+    val description: String,
+    val hashtags: List<String>,
+    val tags: List<String>,
+    val avatarUrl: String?,
+    val channelTitle: String?,
+)
+
+private val videoDetailCache = java.util.concurrent.ConcurrentHashMap<String, VideoDetail>()
+
+/** URL thumbnail video (hqdefault selalu ada untuk video publik). */
+fun thumbnailUrl(videoId: String): String =
+    "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+
+/**
+ * POST InnerTube (key publik bawaan web YouTube, bukan API key pribadi).
+ * Client WEB 2.20241201.00.00 sama seperti ClipIncome private.
+ */
+private fun youtubeiPost(
+    endpoint: String,
+    videoId: String?,
+    continuation: String? = null,
+): JSONObject? = runCatching {
+    val url = "https://www.youtube.com/youtubei/v1/$endpoint" +
+        "?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false"
+    val body = JSONObject()
+        .put(
+            "context",
+            JSONObject().put(
+                "client",
+                JSONObject()
+                    .put("clientName", "WEB")
+                    .put("clientVersion", "2.20241201.00.00")
+            )
+        )
+        .apply {
+            if (videoId != null) put("videoId", videoId)
+            if (continuation != null) put("continuation", continuation)
+        }
+        .toString()
+    val conn = URL(url).openConnection() as HttpURLConnection
+    conn.requestMethod = "POST"
+    conn.connectTimeout = 15_000
+    conn.readTimeout = 20_000
+    conn.doOutput = true
+    conn.setRequestProperty("Content-Type", "application/json")
+    conn.setRequestProperty(
+        "User-Agent",
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    )
+    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+    val code = conn.responseCode
+    val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+        ?.bufferedReader()?.readText().orEmpty()
+    conn.disconnect()
+    if (code !in 200..299 || text.isBlank()) null else JSONObject(text)
+}.getOrNull()
+
+/** Cari attributedDescription.content pertama secara rekursif. */
+private fun findDescription(node: Any?): String? {
+    when (node) {
+        is JSONObject -> {
+            val attributed = node.optJSONObject("attributedDescription")
+            val content = attributed?.optString("content").orEmpty()
+            if (content.isNotBlank()) return content
+            val keys = node.keys()
+            while (keys.hasNext()) {
+                findDescription(node.opt(keys.next()))?.let { return it }
+            }
+        }
+        is JSONArray -> {
+            for (i in 0 until node.length()) {
+                findDescription(node.opt(i))?.let { return it }
+            }
+        }
+    }
+    return null
+}
+
+/** Cari videoOwnerRenderer pertama: avatar terbesar + judul channel. */
+private fun findChannelOwner(node: Any?): Pair<String?, String?>? {
+    when (node) {
+        is JSONObject -> {
+            val owner = node.optJSONObject("videoOwnerRenderer")
+            if (owner != null) {
+                val thumbs = owner.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                var avatar: String? = null
+                var bestWidth = -1
+                if (thumbs != null) {
+                    for (i in 0 until thumbs.length()) {
+                        val t = thumbs.optJSONObject(i) ?: continue
+                        val w = t.optInt("width", 0)
+                        val u = t.optString("url")
+                        if (u.isNotBlank() && w >= bestWidth) {
+                            bestWidth = w
+                            avatar = u
+                        }
+                    }
+                }
+                val titleObj = owner.optJSONObject("title")
+                val title = titleObj?.optJSONArray("runs")?.optJSONObject(0)
+                    ?.optString("text")?.ifBlank { null }
+                    ?: titleObj?.optString("simpleText")?.ifBlank { null }
+                return avatar to title
+            }
+            val keys = node.keys()
+            while (keys.hasNext()) {
+                findChannelOwner(node.opt(keys.next()))?.let { return it }
+            }
+        }
+        is JSONArray -> {
+            for (i in 0 until node.length()) {
+                findChannelOwner(node.opt(i))?.let { return it }
+            }
+        }
+    }
+    return null
+}
+
+/**
+ * Ambil detail video dari InnerTube (next = deskripsi + avatar channel,
+ * player = tag/keywords). Tag bisa kosong bila player kena bot-check —
+ * pemanggil menyembunyikan bagian tag, bukan menampilkan data palsu.
+ * Hasil sukses di-cache di memori per videoId. Gagal total -> null.
+ * Panggil dari background thread.
+ */
+fun fetchVideoDetail(videoId: String): VideoDetail? {
+    videoDetailCache[videoId]?.let { return it }
+    val next = youtubeiPost("next", videoId)
+    val description = next?.let { findDescription(it) }.orEmpty()
+    val owner = next?.let { findChannelOwner(it) }
+    val tags = runCatching {
+        val player = youtubeiPost("player", videoId)
+        val keywords = player?.optJSONObject("videoDetails")?.optJSONArray("keywords")
+        buildList {
+            if (keywords != null) {
+                for (i in 0 until keywords.length()) {
+                    keywords.optString(i).takeIf { it.isNotBlank() }?.let { add(it) }
+                }
+            }
+        }
+    }.getOrDefault(emptyList())
+    if (next == null && tags.isEmpty()) return null
+    val detail = VideoDetail(
+        description = description,
+        hashtags = Regex("#[\\p{L}\\p{N}_]+").findAll(description)
+            .map { it.value }.distinct().toList(),
+        tags = tags,
+        avatarUrl = owner?.first,
+        channelTitle = owner?.second,
+    )
+    videoDetailCache[videoId] = detail
+    return detail
+}
+
+/** Satu komentar YouTube (read-only; balas komentar butuh login OAuth). */
+data class VideoComment(
+    val author: String,
+    val avatarUrl: String?,
+    val text: String,
+    val publishedTime: String,
+    val isCreator: Boolean,
+    val likeText: String?,
+    val replyText: String?,
+    val commentId: String = "",
+    val replies: List<VideoComment> = emptyList(),
+)
+
+private val videoCommentsCache =
+    java.util.concurrent.ConcurrentHashMap<String, List<VideoComment>>()
+
+/** Cari token continuation komentar di engagementPanels secara rekursif. */
+private fun findCommentsToken(node: Any?): String? {
+    when (node) {
+        is JSONObject -> {
+            if (node.optString("panelIdentifier") ==
+                "engagement-panel-comments-section"
+            ) {
+                val token = findContinuationToken(node)
+                if (token != null) return token
+            }
+            val keys = node.keys()
+            while (keys.hasNext()) {
+                findCommentsToken(node.opt(keys.next()))?.let { return it }
+            }
+        }
+        is JSONArray -> {
+            for (i in 0 until node.length()) {
+                findCommentsToken(node.opt(i))?.let { return it }
+            }
+        }
+    }
+    return null
+}
+
+private fun findContinuationToken(node: Any?): String? {
+    when (node) {
+        is JSONObject -> {
+            val command = node.optJSONObject("continuationCommand")
+            val token = command?.optString("token").orEmpty()
+            if (token.isNotBlank()) return token
+            val keys = node.keys()
+            while (keys.hasNext()) {
+                findContinuationToken(node.opt(keys.next()))?.let { return it }
+            }
+        }
+        is JSONArray -> {
+            for (i in 0 until node.length()) {
+                findContinuationToken(node.opt(i))?.let { return it }
+            }
+        }
+    }
+    return null
+}
+
+/**
+ * Kumpulkan semua commentEntityPayload secara rekursif.
+ * minReplyLevel=1 buat respons balasan: hanya payload level>=1 yang
+ * diambil (induk level 0 di respons yang sama dilewati).
+ */
+private fun collectComments(
+    node: Any?,
+    out: MutableList<VideoComment>,
+    minReplyLevel: Int = 0,
+) {
+    when (node) {
+        is JSONObject -> {
+            val payload = node.optJSONObject("commentEntityPayload")
+            if (payload != null) {
+                val props = payload.optJSONObject("properties")
+                val author = payload.optJSONObject("author")
+                val toolbar = payload.optJSONObject("toolbar")
+                val text = props?.optJSONObject("content")
+                    ?.optString("content").orEmpty()
+                val replyLevel = props?.optInt("replyLevel", 0) ?: 0
+                if (text.isNotBlank() && replyLevel >= minReplyLevel) {
+                    out.add(
+                        VideoComment(
+                            author = author?.optString("displayName")
+                                ?.ifBlank { null } ?: "-",
+                            avatarUrl = author?.optString("avatarThumbnailUrl")
+                                ?.ifBlank { null },
+                            text = text,
+                            publishedTime = props?.optString("publishedTime")
+                                .orEmpty(),
+                            isCreator = author?.optBoolean("isCreator") ?: false,
+                            likeText = toolbar?.optString("likeCountA11y")
+                                ?.ifBlank { null }
+                                ?: toolbar?.optString("likeCountNotliked")
+                                    ?.ifBlank { null },
+                            replyText = toolbar?.optString("replyCountA11y")
+                                ?.ifBlank { null }
+                                ?: toolbar?.optString("replyCount")
+                                    ?.ifBlank { null },
+                            commentId = props?.optString("commentId")
+                                .orEmpty(),
+                        )
+                    )
+                }
+            }
+            val keys = node.keys()
+            while (keys.hasNext()) {
+                collectComments(node.opt(keys.next()), out, minReplyLevel)
+            }
+        }
+        is JSONArray -> {
+            for (i in 0 until node.length()) {
+                collectComments(node.opt(i), out, minReplyLevel)
+            }
+        }
+    }
+}
+
+/**
+ * Petakan commentId induk -> token continuation balasan dari
+ * commentThreadRenderer di respons komentar. Hanya thread yang punya
+ * replies.commentRepliesRenderer yang masuk peta.
+ */
+private fun collectReplyTokens(node: Any?, out: MutableMap<String, String>) {
+    when (node) {
+        is JSONObject -> {
+            val thread = node.optJSONObject("commentThreadRenderer")
+            if (thread != null) {
+                val commentId = thread.optJSONObject("commentViewModel")
+                    ?.optJSONObject("commentViewModel")
+                    ?.optString("commentId").orEmpty()
+                val replies = thread.optJSONObject("replies")
+                    ?.optJSONObject("commentRepliesRenderer")
+                val token = replies?.optJSONArray("contents")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("continuationItemRenderer")
+                    ?.optJSONObject("continuationEndpoint")
+                    ?.optJSONObject("continuationCommand")
+                    ?.optString("token")?.ifBlank { null }
+                    ?: replies?.let { findContinuationToken(it) }
+                if (commentId.isNotBlank() && !token.isNullOrBlank()) {
+                    out[commentId] = token
+                }
+            }
+            val keys = node.keys()
+            while (keys.hasNext()) {
+                collectReplyTokens(node.opt(keys.next()), out)
+            }
+        }
+        is JSONArray -> {
+            for (i in 0 until node.length()) {
+                collectReplyTokens(node.opt(i), out)
+            }
+        }
+    }
+}
+
+/**
+ * Ambil balasan satu thread dari token continuation-nya. Respons
+ * kadang kosong/non-JSON sesaat -> retry sekali. Gagal ->
+ * emptyList, induk tetap tampil dengan hitungan reply-nya.
+ */
+private fun fetchCommentReplies(token: String): List<VideoComment> {
+    val response = youtubeiPost("next", null, token)
+        ?: youtubeiPost("next", null, token)
+        ?: return emptyList()
+    return buildList { collectComments(response, this, minReplyLevel = 1) }
+        .distinctBy { it.commentId.ifBlank { it.author + it.text } }
+}
+
+/**
+ * Ambil komentar video dari InnerTube: next pertama buat token
+ * continuation panel komentar, next kedua dengan token itu buat daftar
+ * commentEntityPayload. Thread yang punya balasan (maks 10 pertama)
+ * diambil balasannya lewat token commentThreadRenderer dan ditempel
+ * bersarang ke induknya; gagal satu thread tidak menggagalkan sisanya.
+ * Hasil di-cache per videoId. Gagal -> null, tidak ada komentar ->
+ * emptyList. Panggil dari background thread.
+ */
+fun fetchVideoComments(videoId: String): List<VideoComment>? {
+    videoCommentsCache[videoId]?.let { return it }
+    val comments = runCatching {
+        val first = youtubeiPost("next", videoId) ?: return@runCatching null
+        val token = findCommentsToken(first) ?: return@runCatching emptyList<VideoComment>()
+        val second = youtubeiPost("next", null, token)
+            ?: return@runCatching null
+        val parents = buildList { collectComments(second, this) }
+        val replyTokens = buildMap { collectReplyTokens(second, this) }
+        if (replyTokens.isEmpty()) return@runCatching parents
+        var fetchedThreads = 0
+        parents.map { parent ->
+            val replyToken = replyTokens[parent.commentId]
+            if (replyToken == null || fetchedThreads >= 10) {
+                parent
+            } else {
+                fetchedThreads++
+                val replies = runCatching { fetchCommentReplies(replyToken) }
+                    .getOrDefault(emptyList())
+                if (replies.isEmpty()) parent else parent.copy(replies = replies)
+            }
+        }
+    }.getOrNull()
+    if (!comments.isNullOrEmpty()) videoCommentsCache[videoId] = comments
+    return comments
 }

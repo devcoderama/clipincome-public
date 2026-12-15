@@ -190,7 +190,10 @@ fun buildIngestPayload(platform: String, rawJsResult: String): ScrapeResult {
             .put("video_id", r.optString("video_id"))
             .put("status", r.optString("status").ifBlank { "Pending" })
         if (!r.isNull("campaign")) row.put("campaign", r.optString("campaign"))
-        if (!r.isNull("channel")) row.put("channel", r.optString("channel"))
+        // Channel kosong tetap dikirim dengan fallback: video yang sudah
+        // di-submit tidak boleh hilang dari aplikasi.
+        row.put("channel", channelOrFallback(
+            if (r.isNull("channel")) null else r.optString("channel")))
         if (!r.isNull("title")) row.put("title", r.optString("title"))
         if (!r.isNull("views")) row.put("views", r.optLong("views"))
         if (!r.isNull("est_payout")) {
@@ -298,7 +301,9 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
             if (!o.isNull(k)) {
                 val v = o.opt(k)
                 if (v is org.json.JSONObject) {
-                    pick(v, "name", "title", "handle", "username")?.let { return it }
+                    pick(v, "username", "handle", "account_username",
+                        "channel_handle", "name", "display_name",
+                        "channel_name", "title")?.let { return it }
                 } else if (v != null && v.toString().isNotBlank()) return v.toString()
             }
         }
@@ -350,10 +355,16 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
             .put("video_id", vid)
             .put("status", status)
         pick(o, "campaign_title", "campaign", "campaign_name")?.let { row.put("campaign", it) }
-        pick(o, "verified_account", "social_account_username", "channel",
-            "channel_name", "channel_handle", "handle", "account")?.let {
-            row.put("channel", it)
-        }
+        // Nama channel/handle akun terhubung: bentuk field bisa beda per
+        // platform/akun (objek verified_account, social_account, dst).
+        // Kalau semua kosong, fallback "Channel tidak diketahui" —
+        // jangan kosong, baris tanpa channel dulu dibuang API+aplikasi
+        // sehingga channel yang sudah submit tidak muncul.
+        val channel = pick(o, "verified_account", "social_account",
+            "social_account_username", "account_username", "username",
+            "channel", "channel_name", "channel_handle", "channel_title",
+            "handle", "account", "owner", "creator", "author")
+        row.put("channel", channelOrFallback(channel))
         // Judul konten.com = baris pertama description; Ternak = video_label.
         val title = pick(o, "video_label", "title", "video_title", "caption")
             ?: pick(o, "description")?.lineSequence()?.firstOrNull()?.trim()
