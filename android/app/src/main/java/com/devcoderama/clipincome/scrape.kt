@@ -184,6 +184,13 @@ fun buildIngestPayload(platform: String, rawJsResult: String): ScrapeResult {
     var payoutSum = 0L
     for (i in 0 until reportsIn.length()) {
         val r = reportsIn.getJSONObject(i)
+        // Baris sintetis strategi B (syn_*) TIDAK di-ingest: itu kartu
+        // halaman tanpa id video asli, campaign-nya teks views dan
+        // channel/views/est kosong — dulu 23 baris sampah seperti ini
+        // menetap di database dan tampil sebagai grup channel palsu.
+        // Pratinjau lokal saja; sinkron yang hanya menghasilkan syn_*
+        // dianggap gagal baca halaman, bukan sukses menyimpan sampah.
+        if (r.optString("video_id").startsWith("syn_")) continue
         val row = org.json.JSONObject()
             .put("platform", platform)
             .put("video_url", r.optString("video_url"))
@@ -323,6 +330,30 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
         }
         return null
     }
+    // Seperti pickLong tapi lewati 0: total_earned konten.com sering 0
+    // padahal indication/estimated_payout terisi — dulu 0 itu yang
+    // diambil dan field berikutnya tidak pernah dicoba, est jadi Rp0.
+    fun pickLongNonZero(o: org.json.JSONObject, vararg keys: String): Long? {
+        for (k in keys) {
+            val n = pickLong(o, k)
+            if (n != null && n != 0L) return n
+        }
+        return null
+    }
+    fun pickDouble(o: org.json.JSONObject, vararg keys: String): Double? {
+        for (k in keys) {
+            if (!o.isNull(k)) {
+                val v = o.opt(k)
+                val n = when (v) {
+                    is Number -> v.toDouble()
+                    is String -> v.replace(Regex("[^0-9.]"), "").toDoubleOrNull()
+                    else -> null
+                }
+                if (n != null && n > 0) return n
+            }
+        }
+        return null
+    }
     val reports = org.json.JSONArray()
     var payoutSum = 0L
     for (i in 0 until items.length()) {
@@ -340,9 +371,15 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
             }
         }
         if (vid == null) continue
-        val statusRaw = pick(o, "status", "display_status", "review_status",
+        // Status review yang sebenarnya ada di review_status/
+        // display_status; field "status" konten.com bisa berarti ambang
+        // views tercapai, bukan lolos review — dulu video yang masih
+        // Pending/review tercatat Approved gara-gara urutan ini.
+        val statusRaw = pick(o, "review_status", "display_status", "status",
             "metrics_status", "state") ?: "Pending"
-        val status = when {
+        var status = when {
+            statusRaw.contains("pending", true) || statusRaw.contains("review", true) ||
+                statusRaw.contains("menunggu", true) -> "Pending"
             statusRaw.contains("approv", true) || statusRaw.contains("setujui", true) -> "Approved"
             statusRaw.contains("reject", true) || statusRaw.contains("tolak", true) -> "Rejected"
             statusRaw.contains("paid", true) || statusRaw.contains("bayar", true) ||
@@ -369,31 +406,84 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
         val title = pick(o, "video_label", "title", "video_title", "caption")
             ?: pick(o, "description")?.lineSequence()?.firstOrNull()?.trim()
         title?.let { row.put("title", it) }
-        pickLong(o, "current_views", "views", "view_count", "total_views")?.let {
-            row.put("views", it)
-        }
-        pickLong(o, "total_earned", "indication", "est_payout",
+        val views = pickLong(o, "current_views", "views", "view_count", "total_views")
+        views?.let { row.put("views", it) }
+        // est: lewati 0 dari total_earned, coba indication dst.
+        val est = pickLongNonZero(o, "total_earned", "indication", "est_payout",
             "estimated_payout", "payout", "amount", "earnings",
-            "estimated_earnings", "reward")?.let {
-            row.put("est_payout", it)
-            payoutSum += it
+            "estimated_earnings", "reward") ?: 0L
+        row.put("est_payout", est)
+        payoutSum += est
+        // Approved tanpa est belum terbukti dibayar (baru submit /
+        // masih review tapi field status bilang approved): perlakukan
+        // Pending sampai sinkron berikutnya membawa est > 0.
+        if (status == "Approved" && est == 0L) {
+            status = "Pending"
+            row.put("status", status)
         }
-        pickLong(o, "min_views_at_submit")?.let { row.put("min_cpm", it) }
-        pickLong(o, "max_views_at_submit")?.let { row.put("full_cpm", it) }
+        // Semantik CPM konten.com dari data asli tersimpan:
+        // min_views_at_submit = ambang views CPM penuh (Karomah 10.000,
+        // Nada 5.000) atau ambang submit bila campaign tanpa tier
+        // penuh (Miranda 500, Secret Clean 1.000); max_views_at_submit
+        // = maks views dibayar (1.000.000), BUKAN ambang penuh.
+        // Dulu keduanya disalin mentah ke min_cpm/full_cpm sehingga
+        // proyeksi tidak pernah bisa dihitung. Sekarang:
+        //   min_cpm    = ambang submit/approve (ambang penuh / 10 bila
+        //                tier penuh ada, pola brief konten.com)
+        //   full_cpm   = ambang views tarif CPM penuh
+        //   pay_at_min = bayaran di ambang submit (tarif setengah
+        //                bersih bila ada tier penuh)
+        //   pay_at_full= bayaran di ambang penuh (tarif bersih 80%)
+        // cpm_at_submit/cpm_at_approval = CPM kotor per 1.000 views.
+        val minViewsRaw = pickLong(o, "min_views_at_submit", "min_views",
+            "minimum_views", "min_views_to_approve", "approval_min_views")
+        val cpmGross = pickDouble(o, "cpm_at_approval", "cpm_at_submit",
+            "cpm", "rate_per_1000", "cpm_rate")
+        if (minViewsRaw != null && minViewsRaw > 0) {
+            val fullViews = minViewsRaw
+            val submitViews = if (fullViews >= 5_000) fullViews / 10 else fullViews
+            val adaTierPenuh = fullViews > submitViews
+            row.put("min_cpm", submitViews)
+            row.put("full_cpm", fullViews)
+            // Tarif bersih per view; cadangan dari rasio est/views
+            // bila CPM tidak ada di respons (di bawah tier penuh
+            // rasio itu tarif setengah, jadi digandakan).
+            val netRateFull = when {
+                cpmGross != null -> cpmGross * 0.8 / 1000.0
+                est > 0 && views != null && views > 0 -> {
+                    val ratio = est.toDouble() / views
+                    if (adaTierPenuh && views < fullViews) ratio * 2 else ratio
+                }
+                else -> null
+            }
+            if (netRateFull != null && netRateFull > 0) {
+                val payAtMin = submitViews * netRateFull *
+                    (if (adaTierPenuh) 0.5 else 1.0)
+                row.put("pay_at_min", Math.round(payAtMin))
+                row.put("pay_at_full", Math.round(fullViews * netRateFull))
+            }
+        }
         pick(o, "submitted_at", "created_at")?.let { row.put("upload_time", it) }
         // Tanggal buat kartu Bulan ini: approved_at (status) + submitted_at.
-        pick(o, "approved_at", "reviewed_at", "submitted_at", "created_at")?.let {
-            row.put("status_date", it.take(10))
-        }
+        val statusDate = pick(o, "approved_at", "reviewed_at",
+            "submitted_at", "created_at")?.take(10)
+        statusDate?.let { row.put("status_date", it) }
         pick(o, "submitted_at", "created_at")?.let {
             row.put("report_date", it.take(10))
         }
         pick(o, "description")?.let { row.put("description", it.take(4000)) }
         pick(o, "thumbnail_url", "thumbnail")?.let { row.put("thumbnail_url", it) }
-        pick(o, "payout_date", "payout_at", "estimated_payout_date",
-            "withdrawal_date", "paid_at")?.let {
-            row.put("payout_date", it.take(10))
-        }
+        // Tanggal cair: field API bila ada; tracked-videos tampaknya
+        // tidak membawanya, jadi cadangan pola konten.com/private:
+        // cair = tanggal approve + 5 hari (hanya Approved/Paid).
+        val payoutDate = pick(o, "payout_date", "payout_at",
+            "estimated_payout_date", "withdrawal_date", "paid_at")?.take(10)
+            ?: if ((status == "Approved" || status == "Paid") && statusDate != null) {
+                runCatching {
+                    java.time.LocalDate.parse(statusDate).plusDays(5).toString()
+                }.getOrNull()
+            } else null
+        payoutDate?.let { row.put("payout_date", it) }
         reports.put(row)
     }
     if (reports.length() == 0) return null

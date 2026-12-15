@@ -88,26 +88,38 @@ module.exports = async (req, res) => {
         const chanIds = [...new Set(Object.values(byVideo).map(x => x.channelId))].slice(0, 50);
         let chanById = {};
         if (chanIds.length) {
-          const ch = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&id=' +
+          // statistics buat subscriberCount: pub_channels kosong
+          // (aplikasi tidak pernah kirim channels), subs diambil
+          // langsung dari YouTube di sini.
+          const ch = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&id=' +
             chanIds.join(',') + '&key=' + process.env.YOUTUBE_API_KEY);
           const cj = await ch.json();
-          for (const c of cj.items || []) chanById[c.id] = c.snippet;
+          for (const c of cj.items || []) chanById[c.id] = c;
         }
         for (const r of reports.json || []) {
           const sn = byVideo[r.video_id];
           if (!sn || !r.channel) continue;
-          const cs = chanById[sn.channelId] || {};
+          const chan = chanById[sn.channelId] || {};
+          const cs = chan.snippet || {};
+          const stats = chan.statistics || {};
           channelInfo[String(r.channel).toLowerCase().replace(/^@/, '')] = {
             name: cs.title || sn.channelTitle || '',
             handle: cs.customUrl || ('@' + String(r.channel).replace(/^@/, '')),
             avatar: cs.thumbnails?.medium?.url || cs.thumbnails?.default?.url || '',
+            subs: stats.hiddenSubscriberCount ? null
+              : (stats.subscriberCount != null ? Number(stats.subscriberCount) : null),
+            channelId: sn.channelId || '',
           };
         }
       }
+      // Baris sampah scrape sintetis (syn_*) tidak dikirim lagi;
+      // baris aslinya dihapus permanen saat ingest berikutnya.
       // Video tanpa nama channel tetap dikirim dengan fallback —
       // dulu baris seperti ini dibuang di sini (dan di aplikasi),
       // jadi channel yang sudah submit campaign tidak muncul.
-      const cleanReports = (reports.json || []).map(r => ({
+      const cleanReports = (reports.json || [])
+        .filter(r => !String(r.video_id || '').startsWith('syn_'))
+        .map(r => ({
         ...r,
         channel: (r.channel && String(r.channel).trim() &&
           String(r.channel).trim().toLowerCase() !== 'null')
@@ -144,7 +156,11 @@ module.exports = async (req, res) => {
       if (!dbReady()) return send(res, 200, { ok: false, saved: 0, database_belum_siap: true, error: DB_BELUM_SIAP });
       // Hasil scraping sesi user di aplikasi (konten.com/whop/ternak).
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
-      const rawRows = (body.reports || []).slice(0, 200).map(r => ({
+      // Baris sintetis syn_* dari fallback scrape tidak pernah
+      // disimpan lagi (campaign teks views, channel/views kosong).
+      const rawRows = (body.reports || []).slice(0, 200)
+        .filter(r => !String(r.video_id || '').startsWith('syn_'))
+        .map(r => ({
         ...r, user_id: user,
         // Channel kosong diisi fallback, jangan sampai baris video
         // yang sudah di-submit hilang dari aplikasi.
@@ -175,6 +191,11 @@ module.exports = async (req, res) => {
       // di-submit tapi nama channel-nya tidak terbaca dari API
       // platform; sekarang channel-nya diisi fallback di atas dan
       // tetap tampil di aplikasi.
+      // Yang dihapus hanya baris sampah sintetis syn_* milik user
+      // ini (hasil fallback scrape lama) — dibersihkan tiap ingest
+      // sah masuk, termasuk ingest payout saja.
+      await sb(`/rest/v1/pub_reports?user_id=eq.${user}&video_id=like.syn_*`,
+        { method: 'DELETE' });
       if (body.payout) {
         const pr = await sb('/rest/v1/pub_payout?on_conflict=user_id',
           { method: 'POST', body: JSON.stringify({ ...body.payout, user_id: user }) });

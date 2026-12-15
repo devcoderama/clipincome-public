@@ -62,6 +62,14 @@ data class ReportRow(
     val incomeDate: LocalDate? get() = payoutDate ?: statusDate ?: reportDate
 }
 
+/** Info channel YouTube dari API (snippet + statistics). */
+data class ChannelInfo(
+    val name: String,
+    val avatar: String,
+    val subs: Long? = null,
+    val channelId: String = "",
+)
+
 data class ChannelRow(
     val name: String,
     val handle: String,
@@ -90,13 +98,20 @@ data class ClipData(
     val databaseBelumSiap: Boolean = false,
     /** Target per user dari API/database; null = tabel belum ada. */
     val targetsJson: String? = null,
-    /** Nama + avatar channel asli dari YouTube via API, kunci handle kecil tanpa @. */
-    val channelInfo: Map<String, Pair<String, String>> = emptyMap(),
+    /** Nama + avatar + subs channel asli dari YouTube via API, kunci handle kecil tanpa @. */
+    val channelInfo: Map<String, ChannelInfo> = emptyMap(),
 ) {
     fun channelNameOf(handle: String): String =
-        channelInfo[handle.lowercase().removePrefix("@")]?.first?.ifBlank { null } ?: handle
+        channelInfo[handle.lowercase().removePrefix("@")]?.name?.ifBlank { null } ?: handle
     fun channelAvatarOf(handle: String): String =
-        channelInfo[handle.lowercase().removePrefix("@")]?.second ?: ""
+        channelInfo[handle.lowercase().removePrefix("@")]?.avatar ?: ""
+    fun channelSubsOf(handle: String): Long? =
+        channelInfo[handle.lowercase().removePrefix("@")]?.subs
+    /** Total subs semua channel unik (channelId sama tidak dihitung dua kali). */
+    val totalSubs: Long
+        get() = channelInfo.values
+            .distinctBy { it.channelId.ifBlank { it.name } }
+            .sumOf { it.subs ?: 0L }
 
     fun ytViewsOf(row: ReportRow): Long? = row.videoId?.let { ytViews[it] }
     /** Total view YouTube realtime video yang sudah di-submit (Approved + Pending). */
@@ -107,19 +122,28 @@ data class ClipData(
      */
     /** Proyeksi payout satu baris bila view YT realtime masuk platform. */
     fun projectedOf(row: ReportRow): Long {
+        val est = row.estPayout ?: 0
         val yt = ytViewsOf(row)
-        return if (yt != null && row.platform.equals("konten.com", ignoreCase = true)) {
-            row.projectedPayout(yt) ?: (row.estPayout ?: 0)
-        } else {
-            row.estPayout ?: 0
+        if (yt == null || !row.platform.equals("konten.com", ignoreCase = true)) {
+            return est
         }
+        // Jalur utama: tarif CPM (pay_at_min/pay_at_full dari parser).
+        row.projectedPayout(yt)?.takeIf { it > 0 }?.let { return it }
+        // Cadangan data lama sebelum pay_at terisi: rasio est/views
+        // platform dikali view YT realtime. Jangan diam-diam sama
+        // dengan est — itu yang membuat proyeksi = approved kemarin.
+        val views = (row.views ?: 0).toLong()
+        return if (est > 0 && views > 0) est * yt / views else est
     }
     val totalProjectedApproved: Long
         get() = approved.sumOf { projectedOf(it) }
     val totalYtViewsSubmitted: Long
         get() = reports.filter { it.isApproved || it.isPending }
             .sumOf { ytViewsOf(it) ?: 0L }
-    val approved get() = reports.filter { it.isApproved && (it.estPayout ?: 0) > 0 }
+    /** Semua Approved buat hitungan jumlah (est Rp0 tetap dihitung). */
+    val approved get() = reports.filter { it.isApproved }
+    /** Approved berbayar buat total uang/grafik (est > 0). */
+    val approvedPaid get() = approved.filter { (it.estPayout ?: 0) > 0 }
     val pending get() = reports.filter { it.isPending }
     /** Video sudah upload, belum submit — urut view YT realtime tertinggi. */
     val belumSubmit: List<ReportRow>
@@ -190,19 +214,38 @@ object Api {
         val reports = buildList {
             for (i in 0 until reportsJson.length()) {
                 val o = reportsJson.getJSONObject(i)
+                // Baris sampah scrape sintetis (syn_*) dan campaign
+                // pola teks views tidak ditampilkan — pertahanan
+                // selama baris lama belum terhapus ingest berikutnya.
+                val videoIdRaw = o.optString("video_id")
+                val campaignRaw = o.optString("campaign")
+                if (videoIdRaw.startsWith("syn_") ||
+                    o.optString("video_url").contains("#syn_") ||
+                    Regex("""^\d[\d.,]*\s*(rb|jt|k|m)?\s*views?$""",
+                        RegexOption.IGNORE_CASE).matches(campaignRaw.trim())
+                ) continue
+                val statusRaw = o.optString("status")
+                val statusDateRaw = parseDate(o.optString("status_date"))
                 add(ReportRow(
                     reportDate = parseDate(o.optString("report_date")),
-                    campaign = o.optString("campaign").ifBlank { "-" },
+                    campaign = campaignRaw.ifBlank { "-" },
                     platform = o.optString("platform"),
                     aiName = o.optString("ai_name"),
                     channel = channelOrFallback(o.optString("channel")),
                     title = o.optString("title"),
                     videoUrl = o.optString("video_url"),
                     views = o.optString("views").toIntOrNull(),
-                    status = o.optString("status"),
+                    status = statusRaw,
                     estPayout = parseMoney(o.optString("est_payout")),
-                    payoutDate = parseDate(o.optString("payout_date")),
-                    statusDate = parseDate(o.optString("status_date")),
+                    // Cair = approve + 5 hari bila payout_date kosong
+                    // (data lama semua null; grafik jangan tampil
+                    // tanggal approve sebagai tanggal cair).
+                    payoutDate = parseDate(o.optString("payout_date"))
+                        ?: if (statusRaw.equals("Approved", true) ||
+                            statusRaw.equals("Paid", true)) {
+                            statusDateRaw?.plusDays(5)
+                        } else null,
+                    statusDate = statusDateRaw,
                     minCpm = o.optString("min_cpm").toIntOrNull(),
                     fullCpm = o.optString("full_cpm").toIntOrNull(),
                     payAtMin = parseMoney(o.optString("pay_at_min")),
@@ -244,7 +287,12 @@ object Api {
         val channelInfo = buildMap {
             infoObj?.keys()?.forEach { k ->
                 val o = infoObj.optJSONObject(k)
-                if (o != null) put(k, o.optString("name") to o.optString("avatar"))
+                if (o != null) put(k, ChannelInfo(
+                    name = o.optString("name"),
+                    avatar = o.optString("avatar"),
+                    subs = o.optString("subs").toLongOrNull(),
+                    channelId = o.optString("channelId"),
+                ))
             }
         }
         return ClipData(cleanReports, channels, System.currentTimeMillis(), ytViews, payout,

@@ -1292,7 +1292,9 @@ private fun IncomeRow(row: ReportRow, colorIndex: Int, ytViews: Long? = null) {
 
 @Composable
 private fun HomeScreen(data: ClipData) {
-    val approved = data.approved.sortedByDescending { it.incomeDate ?: LocalDate.MIN }
+    // Hitungan jumlah = semua Approved; uang/grafik = approved berbayar.
+    val approvedCount = data.approved.size
+    val approved = data.approvedPaid.sortedByDescending { it.incomeDate ?: LocalDate.MIN }
     val today = LocalDate.now()
     val upcoming = approved.filter { (it.payoutDate ?: LocalDate.MIN) >= today }
     val nextPayoutDate = upcoming.mapNotNull { it.payoutDate }.minOrNull()
@@ -1348,7 +1350,7 @@ private fun HomeScreen(data: ClipData) {
                         fontSize = 34.sp,
                     )
                     Text(
-                        "${approved.size} video approved • ${data.pending.size} pending",
+                        "$approvedCount video approved • ${data.pending.size} pending",
                         color = Color.White.copy(alpha = 0.85f),
                         fontSize = 13.sp,
                     )
@@ -1532,7 +1534,9 @@ private fun DonutChart(values: List<Pair<String, Long>>) {
 
 @Composable
 private fun ChartsScreen(data: ClipData) {
-    val approved = data.approved
+    // Grafik uang: approved berbayar saja (est Rp0 tidak bikin
+    // campaign/tanggal cair Rp0 palsu).
+    val approved = data.approvedPaid
     // Pasangan (sekarang di platform, proyeksi view YT realtime).
     fun pair(rows: List<ReportRow>) =
         rows.sumOf { it.estPayout ?: 0 } to rows.sumOf { data.projectedOf(it) }
@@ -2382,7 +2386,9 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
             SectionTitle("Semua channel")
             Text(
                 "Total views video submit: ${formatCount(data.totalViewsSubmitted)} • " +
-                    "Total subs: ${formatCount(data.channels.sumOf { (it.totalSubs ?: 0).toLong() })}",
+                    "Total subs: ${formatCount(
+                        data.totalSubs.takeIf { it > 0 }
+                            ?: data.channels.sumOf { (it.totalSubs ?: 0).toLong() })}",
                 color = Muted,
                 fontSize = 13.sp,
                 modifier = Modifier.padding(bottom = 12.dp),
@@ -2418,7 +2424,9 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
                             listOfNotNull(
                                 "$videos video tercatat",
                                 pendingByChannel[name]?.size?.let { "$it pending" },
-                                channel?.totalSubs?.let { "${formatCount(it.toLong())} subs" },
+                                (data.channelSubsOf(name)
+                                    ?: channel?.totalSubs?.toLong())
+                                    ?.let { "${formatCount(it)} subs" },
                                 data.viewsSubmittedOf(name).takeIf { it > 0 }
                                     ?.let { "${formatCount(it)} views" },
                             ).joinToString(" • "),
@@ -2434,10 +2442,23 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
                             fontWeight = FontWeight.ExtraBold,
                             color = if ((totals[name] ?: 0) > 0) Green else Muted,
                         )
+                        // Label jujur: channel pending-saja/Rp0 jangan
+                        // dilabeli "approved".
+                        val approvedHere = data.reports.count {
+                            it.channel == name && it.isApproved
+                        }
+                        val pendingHere = pendingByChannel[name]?.size ?: 0
                         Text(
-                            pendingByChannel[name]?.size?.let { "approved • $it pending" }
-                                ?: "approved",
-                            color = if (pendingByChannel[name] != null) Amber else Muted,
+                            when {
+                                approvedHere > 0 && pendingHere > 0 ->
+                                    "approved • $pendingHere pending"
+                                approvedHere > 0 -> "approved"
+                                pendingHere > 0 -> "$pendingHere pending"
+                                else -> "belum submit"
+                            },
+                            color = if (pendingHere > 0 && approvedHere == 0) {
+                                Amber
+                            } else if (pendingHere > 0) Amber else Muted,
                             fontSize = 12.sp,
                         )
                     }
@@ -2481,10 +2502,12 @@ private fun ChannelDetailScreen(data: ClipData, channelName: String) {
                         color = Color.White.copy(alpha = 0.85f),
                         fontSize = 13.sp,
                     )
-                    if (channel != null) {
+                    val subsHere = data.channelSubsOf(channelName)
+                        ?: channel?.totalSubs?.toLong()
+                    if (subsHere != null) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Subs ${formatCount(channel.totalSubs?.toLong())} • " +
+                            "Subs ${formatCount(subsHere)} • " +
                                 "Views video submit ${formatCount(data.viewsSubmittedOf(channelName))}",
                             color = Color.White.copy(alpha = 0.85f),
                             fontSize = 13.sp,
