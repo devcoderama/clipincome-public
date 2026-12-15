@@ -16,8 +16,8 @@ android {
         applicationId = "com.devcoderama.clipincomepublic"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "0.1.14"
+        versionCode = 16
+        versionName = "0.1.15"
         buildConfigField("String", "API_URL", "\"$apiUrl\"")
     }
 

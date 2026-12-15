@@ -1260,7 +1260,7 @@ private fun StatusChip(status: String) {
 @Composable
 private fun IncomeRow(row: ReportRow, colorIndex: Int, ytViews: Long? = null) {
     var showDetail by remember { mutableStateOf(false) }
-    if (showDetail) VideoDetailDialog(row) { showDetail = false }
+    if (showDetail) VideoDetailDialog(row, ytViews) { showDetail = false }
     Row(
         Modifier
             .fillMaxWidth()
@@ -1977,13 +1977,63 @@ private fun CommentRow(comment: VideoComment, isReply: Boolean = false) {
 }
 
 /**
+ * Blok info popup detail: baris views YT vs platform + selisih +
+ * proyeksi (sama persis format daftar, tapi TANPA ellipsis — di daftar
+ * baris ini kepotong), est payout, dan tanggal cair. Rams 15 Des:
+ * info yang kepotong di daftar harus kelihatan penuh di popup.
+ */
+@Composable
+private fun VideoInfoBlock(row: ReportRow, ytViews: Long?) {
+    if (ytViews != null || row.views != null) {
+        val platformViews = row.views?.toLong()
+        val delta = if (ytViews != null && platformViews != null) {
+            ytViews - platformViews
+        } else {
+            null
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            buildString {
+                append("YT ${formatCount(ytViews)}")
+                append(" • ${row.platform.ifBlank { "platform" }} ${formatCount(platformViews)}")
+                if (delta != null && delta != 0L) {
+                    append(
+                        if (delta > 0) " (+${formatCount(delta)})"
+                        else " (${formatCount(delta)})"
+                    )
+                }
+                val projected = ytViews?.let { row.projectedPayout(it) }
+                if (projected != null && projected != (row.estPayout ?: 0L)) {
+                    append(" → ${formatRupiah(projected)}")
+                }
+            },
+            color = Muted,
+            fontSize = 13.sp,
+        )
+    }
+    val meta = listOfNotNull(
+        (row.estPayout ?: 0).takeIf { it > 0 }?.let { "+" + formatRupiah(it) },
+        row.payoutDate?.let { "cair ${formatDateShort(it)}" },
+    )
+    if (meta.isNotEmpty()) {
+        Spacer(Modifier.height(4.dp))
+        Text(meta.joinToString(" • "), color = Green, fontSize = 13.sp)
+    }
+}
+
+/**
  * Popup detail video seperti ClipIncome private: thumbnail, avatar +
- * channel, judul, deskripsi, hashtag, tag, komentar + reply bersarang.
+ * channel, judul, info views/payout, deskripsi, hashtag, tag,
+ * komentar + reply bersarang.
  * Detail diambil dari InnerTube di background; selama loading judul +
  * thumbnail dari data laporan tetap tampil.
  */
 @Composable
-private fun VideoDetailDialog(row: ReportRow, onDismiss: () -> Unit) {
+private fun VideoDetailDialog(
+    row: ReportRow,
+    ytViews: Long? = null,
+    onDismiss: () -> Unit,
+) {
     val context = LocalContext.current
     val (detail, loading) = rememberVideoDetail(row.videoId)
     val description = detail?.description?.ifBlank { null }
@@ -2072,20 +2122,8 @@ private fun VideoDetailDialog(row: ReportRow, onDismiss: () -> Unit) {
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp,
                 )
-                val metaLine = listOfNotNull(
-                    row.views?.let { "${formatCount(it.toLong())} views" },
-                    (row.estPayout ?: 0).takeIf { it > 0 }
-                        ?.let { "+" + formatRupiah(it) },
-                    row.payoutDate?.let { "cair ${formatDateShort(it)}" },
-                )
-                if (metaLine.isNotEmpty()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        metaLine.joinToString(" • "),
-                        color = Muted, fontSize = 13.sp,
-                    )
-                }
-                if (row.isPending) PendingProgress(row, null)
+                VideoInfoBlock(row, ytViews)
+                if (row.isPending) PendingProgress(row, ytViews)
                 Spacer(Modifier.height(12.dp))
                 when {
                     loading && description == null ->
@@ -2199,7 +2237,7 @@ private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
     var showTrackPage by remember { mutableStateOf(false) }
     var trackMsg by remember { mutableStateOf<String?>(null) }
     var detailRow by remember { mutableStateOf<ReportRow?>(null) }
-    detailRow?.let { VideoDetailDialog(it) { detailRow = null } }
+    detailRow?.let { VideoDetailDialog(it, data.ytViewsOf(it)) { detailRow = null } }
     if (showTrackPage) {
         TrackVideoPage(
             onBack = { showTrackPage = false },
@@ -2586,7 +2624,7 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
 @Composable
 private fun ChannelDetailScreen(data: ClipData, channelName: String) {
     var detailRow by remember { mutableStateOf<ReportRow?>(null) }
-    detailRow?.let { VideoDetailDialog(it) { detailRow = null } }
+    detailRow?.let { VideoDetailDialog(it, data.ytViewsOf(it)) { detailRow = null } }
     // visibleReports sudah upload terbaru di atas; filter mewarisi.
     val rows = remember(data, channelName) { data.reportsOfChannel(channelName) }
     val approved = remember(rows) { rows.filter { it.isApproved } }
