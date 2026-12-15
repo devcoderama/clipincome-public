@@ -409,7 +409,12 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
         val views = pickLong(o, "current_views", "views", "view_count", "total_views")
         views?.let { row.put("views", it) }
         // est: lewati 0 dari total_earned, coba indication dst.
-        val est = pickLongNonZero(o, "total_earned", "indication", "est_payout",
+        // CATATAN: field itu nyangkut di angka submit/approval awal
+        // dan tidak ikut naik saat views naik (15 Des: views
+        // 110.233, est Rp9.163 vs dashboard Rp529.118) — di bawah,
+        // setelah tarif tier terbaca, est dihitung ulang dari
+        // views x tarif dan diambil yang terbesar.
+        var est = pickLongNonZero(o, "total_earned", "indication", "est_payout",
             "estimated_payout", "payout", "amount", "earnings",
             "estimated_earnings", "reward") ?: 0L
         row.put("est_payout", est)
@@ -461,6 +466,32 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
                     (if (adaTierPenuh) 0.5 else 1.0)
                 row.put("pay_at_min", Math.round(payAtMin))
                 row.put("pay_at_full", Math.round(fullViews * netRateFull))
+                // Est berjalan = views konten x tarif tier (di bawah
+                // ambang penuh tarif setengah, di atasnya tarif
+                // penuh) — persis hitungan dashboard konten.com.
+                // Ambil yang terbesar lawan est mentah platform.
+                if (views != null && views >= submitViews) {
+                    val estTier = if (adaTierPenuh && views >= fullViews) {
+                        views * Math.round(fullViews * netRateFull) / fullViews
+                    } else {
+                        views * Math.round(payAtMin) / submitViews
+                    }
+                    if (estTier > est) {
+                        payoutSum += estTier - est
+                        est = estTier
+                        row.put("est_payout", est)
+                    }
+                    // Approved yang tadi diturunkan jadi Pending
+                    // gara-gara est mentah Rp0: pulihkan bila est
+                    // hitungan terbukti > 0 dan status mentah memang
+                    // approved.
+                    if (status == "Pending" && est > 0 &&
+                        (statusRaw.contains("approv", true) ||
+                            statusRaw.contains("setujui", true))) {
+                        status = "Approved"
+                        row.put("status", status)
+                    }
+                }
             }
         }
         pick(o, "submitted_at", "created_at")?.let { row.put("upload_time", it) }

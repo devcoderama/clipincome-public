@@ -39,6 +39,32 @@ async function sb(path, opts = {}) {
   return { status: r.status, json, text };
 }
 function send(res, code, obj) { res.status(code).json(obj); }
+// Est payout konten.com dari tracked-videos (total_earned/indication)
+// TIDAK ikut naik saat views naik: nilainya nyangkut di angka
+// submit/approval awal (terbukti 15 Des 2026: views 110.233 tapi est
+// Rp9.163, padahal dashboard konten.com Rp529.118). Dashboard
+// menghitung est = views x tarif tier CPM, dan tarif itu sudah
+// tersimpan per baris (min_cpm/full_cpm/pay_at_min/pay_at_full).
+// Hitung ulang di sini dan ambil yang terbesar: di bawah ambang
+// penuh tarif pay_at_min/min_cpm per view, di atasnya
+// pay_at_full/full_cpm. Cocok persis angka live: 110233x4,8=529118,
+// 55335x4,8=265608, Teh 33977x6,4=217452, Miranda 671x4=2684.
+function effectiveEst(r) {
+  const est = Number(r.est_payout) || 0;
+  if (String(r.platform || '').toLowerCase() !== 'konten.com') {
+    return r.est_payout == null ? r.est_payout : est;
+  }
+  const views = Number(r.views) || 0;
+  const min = Number(r.min_cpm) || 0;
+  const payMin = Number(r.pay_at_min) || 0;
+  const full = Number(r.full_cpm) || 0;
+  const payFull = Number(r.pay_at_full) || 0;
+  if (!views || !min || !payMin || views < min) return est;
+  const hitung = (full && payFull && views >= full)
+    ? Math.floor(views * payFull / full)
+    : Math.floor(views * payMin / min);
+  return Math.max(est, hitung);
+}
 function dbReady() {
   const u = process.env.SUPABASE_URL || '';
   return /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/.test(u) &&
@@ -121,6 +147,9 @@ module.exports = async (req, res) => {
         .filter(r => !String(r.video_id || '').startsWith('syn_'))
         .map(r => ({
         ...r,
+        // Est dihitung ulang dari views + tarif tier: data lama
+        // yang est-nya nyangkut langsung benar tanpa sinkron ulang.
+        est_payout: effectiveEst(r),
         channel: (r.channel && String(r.channel).trim() &&
           String(r.channel).trim().toLowerCase() !== 'null')
           ? r.channel : 'Channel tidak diketahui',
@@ -162,6 +191,9 @@ module.exports = async (req, res) => {
         .filter(r => !String(r.video_id || '').startsWith('syn_'))
         .map(r => ({
         ...r, user_id: user,
+        // Simpan est hasil hitung tier bila lebih besar dari est
+        // mentah platform (yang nyangkut di angka awal).
+        est_payout: effectiveEst(r),
         // Channel kosong diisi fallback, jangan sampai baris video
         // yang sudah di-submit hilang dari aplikasi.
         channel: (r.channel && String(r.channel).trim() &&

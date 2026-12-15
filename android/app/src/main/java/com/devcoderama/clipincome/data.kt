@@ -226,7 +226,7 @@ object Api {
                 ) continue
                 val statusRaw = o.optString("status")
                 val statusDateRaw = parseDate(o.optString("status_date"))
-                add(ReportRow(
+                val parsedRow = ReportRow(
                     reportDate = parseDate(o.optString("report_date")),
                     campaign = campaignRaw.ifBlank { "-" },
                     platform = o.optString("platform"),
@@ -253,7 +253,17 @@ object Api {
                     uploadTime = o.optString("upload_time"),
                     description = o.optString("description"),
                     thumbnailUrl = o.optString("thumbnail_url"),
-                ))
+                )
+                // Est mentah platform nyangkut di angka awal submit/
+                // approval; est berjalan = views konten x tarif tier.
+                // Ambil yang terbesar supaya kartu/total tidak basi
+                // walau API/database masih menyimpan angka lama.
+                val estTier = if (parsedRow.platform.equals("konten.com", true)) {
+                    parsedRow.projectedPayout((parsedRow.views ?: 0).toLong()) ?: 0L
+                } else 0L
+                add(if (estTier > (parsedRow.estPayout ?: 0L)) {
+                    parsedRow.copy(estPayout = estTier)
+                } else parsedRow)
             }
         }
         val channels = buildList {
