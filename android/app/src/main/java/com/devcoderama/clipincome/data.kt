@@ -4,7 +4,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.OffsetDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -50,17 +55,76 @@ data class ReportRow(
             forViews * payMin / min
         }
     }
+    // Semua nilai turunan dihitung SEKALI saat baris dibuat (data
+    // dimuat), bukan getter: getter lama mengompilasi Regex di tiap
+    // akses dan sorting memanggilnya di tiap perbandingan -> lag
+    // scroll (pelajaran ClipIncome pribadi v0.2.18 -> v0.2.19).
     /** ID video YouTube dari URL (shorts/watch/youtu.be). */
-    val videoId: String?
-        get() = Regex("(?:shorts/|watch\\?v=|youtu\\.be/)([A-Za-z0-9_-]{6,})")
-            .find(videoUrl)?.groupValues?.get(1)
-    val isApproved get() = status.equals("Approved", ignoreCase = true)
-    val isPending get() = status.equals("Pending", ignoreCase = true)
+    val videoId: String? =
+        VIDEO_ID_REGEX.find(videoUrl)?.groupValues?.get(1)
+    val isApproved: Boolean = status.equals("Approved", ignoreCase = true)
+    val isPending: Boolean = status.equals("Pending", ignoreCase = true)
     /** Sudah upload tapi belum di-submit ke platform (status laporan harian). */
-    val isBelumSubmit get() = status.contains("Belum Submit", ignoreCase = true)
-    /** Tanggal yang dipakai buat urutan penghasilan: cair, lalu status, lalu upload. */
-    val incomeDate: LocalDate? get() = payoutDate ?: statusDate ?: reportDate
+    val isBelumSubmit: Boolean = status.contains("Belum Submit", ignoreCase = true)
+    /** Tanggal yang dipakai buat hitungan bulan/cair: cair, lalu status, lalu laporan. */
+    val incomeDate: LocalDate? = payoutDate ?: statusDate ?: reportDate
+    /**
+     * Tanggal+jam upload ASLI (WIB) dari upload_time. Sumber utama
+     * API: snippet.publishedAt YouTube (ISO instant UTC, mis.
+     * "2026-12-15T00:14:00Z" = 07:14 WIB). Format lokal
+     * "2026-12-15 07:14" dianggap sudah WIB. Tanpa jam valid ->
+     * null (tampil tanggal saja, tidak mengarang jam).
+     */
+    val uploadDateTimeWib: LocalDateTime? = parseUploadDateTimeWib(uploadTime)
+    /**
+     * Kunci urutan daftar (terbaru di atas): epoch-menit upload.
+     * Tanpa jam: reportDate jam 00:00. Tanpa tanggal: paling bawah.
+     */
+    val uploadSortKey: Long = run {
+        val dt = uploadDateTimeWib
+            ?: reportDate?.atTime(LocalTime.MIDNIGHT)
+        dt?.let { it.toLocalDate().toEpochDay() * 1440L + it.hour * 60L + it.minute }
+            ?: Long.MIN_VALUE
+    }
+    /** "07:14-15-12-2026" siap tampil (sama persis pribadi); "" bila tanpa tanggal. */
+    val uploadStamp: String = run {
+        val dt = uploadDateTimeWib
+        when {
+            dt != null -> "%02d:%02d-%02d-%02d-%04d".format(
+                dt.hour, dt.minute, dt.dayOfMonth, dt.monthValue, dt.year)
+            reportDate != null -> "%02d-%02d-%04d".format(
+                reportDate.dayOfMonth, reportDate.monthValue, reportDate.year)
+            else -> ""
+        }
+    }
 }
+
+private val VIDEO_ID_REGEX = Regex("(?:shorts/|watch\\?v=|youtu\\.be/)([A-Za-z0-9_-]{6,})")
+private val UPLOAD_LOCAL_REGEX =
+    Regex("""(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})""")
+private val WIB_ZONE: ZoneId = ZoneId.of("Asia/Jakarta")
+
+/** Parse upload_time jadi tanggal+jam WIB; null bila tidak ada jam valid. */
+private fun parseUploadDateTimeWib(raw: String): LocalDateTime? {
+    val s = raw.trim()
+    if (s.isEmpty()) return null
+    // ISO instant/offset (publishedAt YouTube, UTC) -> WIB.
+    runCatching { return Instant.parse(s).atZone(WIB_ZONE).toLocalDateTime() }
+    runCatching { return OffsetDateTime.parse(s).atZoneSameInstant(WIB_ZONE).toLocalDateTime() }
+    // Format lokal "2026-12-15 07:14" (sudah WIB).
+    val m = UPLOAD_LOCAL_REGEX.find(s) ?: return null
+    return runCatching {
+        LocalDateTime.of(
+            m.groupValues[1].toInt(), m.groupValues[2].toInt(),
+            m.groupValues[3].toInt(), m.groupValues[4].toInt(),
+            m.groupValues[5].toInt(),
+        )
+    }.getOrNull()
+}
+
+/** Urut daftar video: upload terbaru paling atas, tanpa tanggal paling bawah. */
+fun List<ReportRow>.sortedNewestFirst(): List<ReportRow> =
+    sortedByDescending { it.uploadSortKey }
 
 /** Info channel YouTube dari API (snippet + statistics). */
 data class ChannelInfo(
@@ -108,10 +172,17 @@ data class ClipData(
     fun channelSubsOf(handle: String): Long? =
         channelInfo[handle.lowercase().removePrefix("@")]?.subs
     /** Total subs semua channel unik (channelId sama tidak dihitung dua kali). */
-    val totalSubs: Long
-        get() = channelInfo.values
+    val totalSubs: Long by lazy {
+        channelInfo.values
             .distinctBy { it.channelId.ifBlank { it.name } }
             .sumOf { it.subs ?: 0L }
+    }
+    /**
+     * Semua laporan terurut upload terbaru di atas — daftar turunan
+     * (approved/pending/belum submit/per channel) mewarisi urutan.
+     * lazy: filter+sort SEKALI per ClipData, bukan per recomposition.
+     */
+    val visibleReports: List<ReportRow> by lazy { reports.sortedNewestFirst() }
 
     fun ytViewsOf(row: ReportRow): Long? = row.videoId?.let { ytViews[it] }
     /** Total view YouTube realtime video yang sudah di-submit (Approved + Pending). */
@@ -135,33 +206,54 @@ data class ClipData(
         val views = (row.views ?: 0).toLong()
         return if (est > 0 && views > 0) est * yt / views else est
     }
-    val totalProjectedApproved: Long
-        get() = approved.sumOf { projectedOf(it) }
-    val totalYtViewsSubmitted: Long
-        get() = reports.filter { it.isApproved || it.isPending }
+    val totalProjectedApproved: Long by lazy { approved.sumOf { projectedOf(it) } }
+    val totalYtViewsSubmitted: Long by lazy {
+        visibleReports.filter { it.isApproved || it.isPending }
             .sumOf { ytViewsOf(it) ?: 0L }
-    /** Semua Approved buat hitungan jumlah (est Rp0 tetap dihitung). */
-    val approved get() = reports.filter { it.isApproved }
-    /** Approved berbayar buat total uang/grafik (est > 0). */
-    val approvedPaid get() = approved.filter { (it.estPayout ?: 0) > 0 }
-    val pending get() = reports.filter { it.isPending }
-    /** Video sudah upload, belum submit — urut view YT realtime tertinggi. */
-    val belumSubmit: List<ReportRow>
-        get() = reports.filter { it.isBelumSubmit }
-            .sortedByDescending { ytViewsOf(it) ?: (it.views ?: 0).toLong() }
-    val totalApproved get() = approved.sumOf { it.estPayout ?: 0 }
+    }
+    /** Semua Approved buat hitungan jumlah (est Rp0 tetap dihitung), terbaru di atas. */
+    val approved: List<ReportRow> by lazy { visibleReports.filter { it.isApproved } }
+    /** Approved berbayar buat total uang/grafik (est > 0), terbaru di atas. */
+    val approvedPaid: List<ReportRow> by lazy {
+        approved.filter { (it.estPayout ?: 0) > 0 }
+    }
+    val pending: List<ReportRow> by lazy { visibleReports.filter { it.isPending } }
+    /** Video sudah upload, belum submit — upload terbaru di atas. */
+    val belumSubmit: List<ReportRow> by lazy {
+        visibleReports.filter { it.isBelumSubmit }
+    }
+    val totalApproved: Long by lazy { approved.sumOf { it.estPayout ?: 0 } }
     /** Views video yang sudah di-submit (Approved + Pending), semua platform. */
-    val totalViewsSubmitted: Long
-        get() = reports.filter { it.isApproved || it.isPending }.sumOf { (it.views ?: 0).toLong() }
-    /** Views konten.com saja (Approved + Pending) — sama dengan Total Views di clipper-analytic. */
-    val totalViewsKonten: Long
-        get() = reports.filter {
-            (it.isApproved || it.isPending) && it.platform.equals("konten.com", ignoreCase = true)
-        }.sumOf { (it.views ?: 0).toLong() }
-    /** Views video submit milik satu channel (Approved + Pending). */
-    fun viewsSubmittedOf(channel: String): Long =
-        reports.filter { it.channel == channel && (it.isApproved || it.isPending) }
+    val totalViewsSubmitted: Long by lazy {
+        visibleReports.filter { it.isApproved || it.isPending }
             .sumOf { (it.views ?: 0).toLong() }
+    }
+    /** Views konten.com saja (Approved + Pending) — sama dengan Total Views di clipper-analytic. */
+    val totalViewsKonten: Long by lazy {
+        visibleReports.filter {
+            (it.isApproved || it.isPending) &&
+                it.platform.equals("konten.com", ignoreCase = true)
+        }.sumOf { (it.views ?: 0).toLong() }
+    }
+    /** Views video submit per channel, dihitung sekali (bukan filter per item). */
+    private val viewsSubmittedByChannel: Map<String, Long> by lazy {
+        visibleReports.filter { it.isApproved || it.isPending }
+            .groupBy { it.channel }
+            .mapValues { (_, rows) -> rows.sumOf { (it.views ?: 0).toLong() } }
+    }
+    fun viewsSubmittedOf(channel: String): Long =
+        viewsSubmittedByChannel[channel] ?: 0L
+    /** Jumlah video per channel, dihitung sekali. */
+    val videoCountByChannel: Map<String, Int> by lazy {
+        visibleReports.groupingBy { it.channel }.eachCount()
+    }
+    /** Jumlah approved per channel, dihitung sekali. */
+    val approvedCountByChannel: Map<String, Int> by lazy {
+        approved.groupingBy { it.channel }.eachCount()
+    }
+    /** Video satu channel, upload terbaru di atas (mewarisi visibleReports). */
+    fun reportsOfChannel(channel: String): List<ReportRow> =
+        visibleReports.filter { it.channel == channel }
 }
 
 /** Token akses ditolak API (HTTP 401) — aplikasi dikunci di halaman token. */
@@ -399,15 +491,18 @@ fun formatRupiah(value: Long): String {
 
 fun formatDate(date: LocalDate?): String = date?.format(dateFmt) ?: "-"
 
-/** "13 Des 2026, 11:08 WIB" dari upload_time "2026-12-13 11:08"; tanpa jam bila kosong. */
+/** "Upload 07:14-15-12-2026" sama persis pribadi; "" bila tanpa tanggal. */
+fun formatUploadStamp(row: ReportRow): String =
+    if (row.uploadStamp.isBlank()) "" else "Upload ${row.uploadStamp}"
+
+/** "15 Des 2026, 07:14 WIB" dari jam upload asli; tanpa jam bila kosong. */
 fun formatUploadDateTime(row: ReportRow): String {
-    val jam = Regex("""(\d{1,2}):(\d{2})""").find(row.uploadTime)
-    val tanggal = formatDate(row.reportDate)
-    return if (jam != null) {
-        val hh = jam.groupValues[1].padStart(2, '0')
-        "$tanggal, $hh:${jam.groupValues[2]} WIB"
+    val dt = row.uploadDateTimeWib
+    return if (dt != null) {
+        "${formatDate(dt.toLocalDate())}, " +
+            "%02d:%02d WIB".format(dt.hour, dt.minute)
     } else {
-        tanggal
+        formatDate(row.reportDate)
     }
 }
 fun formatDateShort(date: LocalDate?): String = date?.format(dateFmtShort) ?: "-"

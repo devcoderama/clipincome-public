@@ -98,18 +98,28 @@ module.exports = async (req, res) => {
         fetchedAt: new Date().toISOString(),
       });
       // Views realtime YouTube untuk video user ini (key hanya di server).
-      const ids = [...new Set((reports.json || []).map(r => r.video_id).filter(Boolean))].slice(0, 50);
+      const ids = [...new Set((reports.json || []).map(r => r.video_id).filter(Boolean))];
       let ytViews = {};
+      // Jam upload ASLI YouTube (snippet.publishedAt) per video.
+      // upload_time di database isinya jam submit konten.com
+      // (submitted_at), bukan jam upload — aplikasi menampilkan
+      // "Upload JJ:MM-DD-MM-YYYY" dari publishedAt ini.
+      let ytPublishedAt = {};
       // Nama + avatar channel asli dari YouTube (server-side, key di env).
       let channelInfo = {};
       if (ids.length && process.env.YOUTUBE_API_KEY) {
-        const yt = await fetch('https://www.googleapis.com/youtube/v3/videos?part=statistics,snippet&id=' +
-          ids.join(',') + '&key=' + process.env.YOUTUBE_API_KEY);
-        const yj = await yt.json();
         const byVideo = {};
-        for (const item of yj.items || []) {
-          ytViews[item.id] = Number(item.statistics?.viewCount || 0);
-          if (item.snippet?.channelId) byVideo[item.id] = item.snippet;
+        // videos.list maks 50 id per panggilan: chunk supaya video
+        // ke-51 dst tetap dapat views + jam upload.
+        for (let i = 0; i < ids.length; i += 50) {
+          const yt = await fetch('https://www.googleapis.com/youtube/v3/videos?part=statistics,snippet&id=' +
+            ids.slice(i, i + 50).join(',') + '&key=' + process.env.YOUTUBE_API_KEY);
+          const yj = await yt.json();
+          for (const item of yj.items || []) {
+            ytViews[item.id] = Number(item.statistics?.viewCount || 0);
+            if (item.snippet?.publishedAt) ytPublishedAt[item.id] = item.snippet.publishedAt;
+            if (item.snippet?.channelId) byVideo[item.id] = item.snippet;
+          }
         }
         const chanIds = [...new Set(Object.values(byVideo).map(x => x.channelId))].slice(0, 50);
         let chanById = {};
@@ -150,6 +160,10 @@ module.exports = async (req, res) => {
         // Est dihitung ulang dari views + tarif tier: data lama
         // yang est-nya nyangkut langsung benar tanpa sinkron ulang.
         est_payout: effectiveEst(r),
+        // Jam upload asli YouTube saja; upload_time database
+        // (jam submit) TIDAK dipakai sebagai jam upload. Kosong =
+        // aplikasi tampilkan tanggal laporan tanpa jam.
+        upload_time: ytPublishedAt[r.video_id] || null,
         channel: (r.channel && String(r.channel).trim() &&
           String(r.channel).trim().toLowerCase() !== 'null')
           ? r.channel : 'Channel tidak diketahui',

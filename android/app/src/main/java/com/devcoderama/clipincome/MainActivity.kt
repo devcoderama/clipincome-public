@@ -35,6 +35,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -1283,6 +1284,15 @@ private fun IncomeRow(row: ReportRow, colorIndex: Int, ytViews: Long? = null) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (row.uploadStamp.isNotBlank()) {
+                Text(
+                    formatUploadStamp(row),
+                    color = Muted,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (ytViews != null || row.views != null) {
                 val platformViews = row.views?.toLong()
                 val delta = if (ytViews != null && platformViews != null) ytViews - platformViews else null
@@ -1326,28 +1336,76 @@ private fun IncomeRow(row: ReportRow, colorIndex: Int, ytViews: Long? = null) {
     }
 }
 
+/**
+ * Satu baris video sebagai item LazyColumn sendiri (lazy beneran,
+ * key stabil di pemanggil) dengan tampilan menyatu seperti satu
+ * WhiteCard: sudut membulat hanya baris pertama/terakhir.
+ */
+@Composable
+private fun IncomeRowCard(
+    row: ReportRow,
+    index: Int,
+    isFirst: Boolean,
+    isLast: Boolean,
+    ytViews: Long?,
+) {
+    val shape = RoundedCornerShape(
+        topStart = if (isFirst) 20.dp else 0.dp,
+        topEnd = if (isFirst) 20.dp else 0.dp,
+        bottomStart = if (isLast) 20.dp else 0.dp,
+        bottomEnd = if (isLast) 20.dp else 0.dp,
+    )
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .background(CardWhite, shape)
+            .padding(
+                start = 18.dp,
+                end = 18.dp,
+                top = if (isFirst) 8.dp else 0.dp,
+                bottom = if (isLast) 8.dp else 0.dp,
+            )
+    ) {
+        IncomeRow(row, index, ytViews)
+    }
+}
+
 @Composable
 private fun HomeScreen(data: ClipData) {
     // Hitungan jumlah = semua Approved; uang/grafik = approved berbayar.
     val approvedCount = data.approved.size
-    val approved = data.approvedPaid.sortedByDescending { it.incomeDate ?: LocalDate.MIN }
+    // approvedPaid sudah upload terbaru di atas (visibleReports);
+    // agregat di-remember(data) supaya tidak filter/group ulang
+    // tiap recomposition saat scroll.
+    val approved = data.approvedPaid
     val today = LocalDate.now()
-    val upcoming = approved.filter { (it.payoutDate ?: LocalDate.MIN) >= today }
-    val nextPayoutDate = upcoming.mapNotNull { it.payoutDate }.minOrNull()
-    val nextPayoutTotal = upcoming.filter { it.payoutDate == nextPayoutDate }
-        .sumOf { it.estPayout ?: 0 }
-    val thisMonthComputed = approved.filter {
-        val d = it.incomeDate
-        d != null && d.year == today.year && d.month == today.month
-    }.sumOf { it.estPayout ?: 0 }
+    val upcoming = remember(data) {
+        approved.filter { (it.payoutDate ?: LocalDate.MIN) >= today }
+    }
+    val nextPayoutDate = remember(data) {
+        upcoming.mapNotNull { it.payoutDate }.minOrNull()
+    }
+    val nextPayoutTotal = remember(data) {
+        upcoming.filter { it.payoutDate == nextPayoutDate }
+            .sumOf { it.estPayout ?: 0 }
+    }
+    val thisMonthComputed = remember(data) {
+        approved.filter {
+            val d = it.incomeDate
+            d != null && d.year == today.year && d.month == today.month
+        }.sumOf { it.estPayout ?: 0 }
+    }
     // Bulan ini dari earnings/summary thisMonth; cadangan hitungan
     // approved bulan berjalan; jangan Rp0 bila ada data approved.
     val thisMonth = data.payout?.bulanIni?.takeIf { it > 0 }
         ?: thisMonthComputed.takeIf { it > 0 }
         ?: data.totalApproved
-    val byPlatform = approved.groupBy { it.platform.ifBlank { "lainnya" } }
-        .mapValues { (_, rows) -> rows.sumOf { it.estPayout ?: 0 } }
-        .entries.sortedByDescending { it.value }
+    val byPlatform = remember(data) {
+        approved.groupBy { it.platform.ifBlank { "lainnya" } }
+            .mapValues { (_, rows) -> rows.sumOf { it.estPayout ?: 0 } }
+            .entries.sortedByDescending { it.value }
+    }
+    val topApproved = remember(data) { approved.take(20) }
     val greeting = when (LocalTime.now().hour) {
         in 4..10 -> "Selamat pagi"
         in 11..14 -> "Selamat siang"
@@ -1528,12 +1586,17 @@ private fun HomeScreen(data: ClipData) {
                 }
             }
         } else {
-            item {
-                WhiteCard {
-                    approved.take(20).forEachIndexed { index, row ->
-                        IncomeRow(row, index, data.ytViewsOf(row))
-                    }
-                }
+            itemsIndexed(
+                topApproved,
+                key = { _, row -> row.videoUrl.ifBlank { row.title + row.uploadStamp } },
+                contentType = { _, _ -> "income" },
+            ) { index, row ->
+                IncomeRowCard(
+                    row, index,
+                    isFirst = index == 0,
+                    isLast = index == topApproved.lastIndex,
+                    ytViews = data.ytViewsOf(row),
+                )
             }
         }
         item { Spacer(Modifier.height(28.dp)) }
@@ -1576,21 +1639,27 @@ private fun ChartsScreen(data: ClipData) {
     // Pasangan (sekarang di platform, proyeksi view YT realtime).
     fun pair(rows: List<ReportRow>) =
         rows.sumOf { it.estPayout ?: 0 } to rows.sumOf { data.projectedOf(it) }
-    val byCampaign = approved.groupBy { shortCampaign(it.campaign) }
-        .mapValues { (_, rows) -> pair(rows) }
-        .entries.sortedByDescending { it.value.second }
+    val byCampaign = remember(data) {
+        approved.groupBy { shortCampaign(it.campaign) }
+            .mapValues { (_, rows) -> pair(rows) }
+            .entries.sortedByDescending { it.value.second }
+    }
     // Per tanggal cair: payout_date bila ada, cadangan approved_at
     // (status_date) lalu tanggal submit — jangan kosong bila ada approved.
-    val byPayout = approved.map { row ->
-            (row.payoutDate ?: row.statusDate ?: row.reportDate
-                ?: parseDate(row.uploadTime) ?: java.time.LocalDate.now()) to row
-        }
-        .groupBy({ it.first }, { it.second })
-        .mapValues { (_, rows) -> pair(rows) }
-        .entries.sortedBy { it.key }
-    val byChannel = approved.groupBy { it.channel }
-        .mapValues { (_, rows) -> pair(rows) }
-        .entries.sortedByDescending { it.value.second }
+    val byPayout = remember(data) {
+        approved.map { row ->
+                (row.payoutDate ?: row.statusDate ?: row.reportDate
+                    ?: java.time.LocalDate.now()) to row
+            }
+            .groupBy({ it.first }, { it.second })
+            .mapValues { (_, rows) -> pair(rows) }
+            .entries.sortedBy { it.key }
+    }
+    val byChannel = remember(data) {
+        approved.groupBy { it.channel }
+            .mapValues { (_, rows) -> pair(rows) }
+            .entries.sortedByDescending { it.value.second }
+    }
 
     @Composable
     fun AmountPair(current: Long, projected: Long) {
@@ -2174,7 +2243,11 @@ private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
                 }
             }
         }
-        items(rows) { row ->
+        items(
+            rows,
+            key = { it.videoUrl.ifBlank { it.title + it.uploadStamp } },
+            contentType = { "belum-submit" },
+        ) { row ->
             val ytViews = data.ytViewsOf(row)
             val views = ytViews ?: (row.views ?: 0).toLong()
             val ambang = row.minCpm
@@ -2202,7 +2275,10 @@ private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                "${row.channel} • ${row.campaign} • ${formatUploadDateTime(row)}",
+                                "${row.channel} • ${row.campaign}" +
+                                    if (row.uploadStamp.isNotBlank()) {
+                                        " • ${formatUploadStamp(row)}"
+                                    } else "",
                                 color = Muted,
                                 fontSize = 13.sp,
                                 maxLines = 1,
@@ -2408,15 +2484,19 @@ private fun ChannelAvatar(data: ClipData, handle: String) {
 
 @Composable
 private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
-    val totals = data.approved.groupBy { it.channel }
-        .mapValues { (_, rows) -> rows.sumOf { it.estPayout ?: 0 } }
-    val pendingByChannel = data.pending.groupBy { it.channel }
+    val totals = remember(data) {
+        data.approved.groupBy { it.channel }
+            .mapValues { (_, rows) -> rows.sumOf { it.estPayout ?: 0 } }
+    }
+    val pendingByChannel = remember(data) { data.pending.groupBy { it.channel } }
     // Semua channel dari laporan tampil (termasuk yang videonya baru
     // Belum Submit/Rejected atau channel-nya fallback) — dulu hanya
     // approved+pending, channel lain tidak muncul di daftar.
-    val names = (data.channels.map { it.name } +
-        data.reports.map { it.channel }).distinct()
-        .sortedByDescending { totals[it] ?: 0 }
+    val names = remember(data) {
+        (data.channels.map { it.name } +
+            data.visibleReports.map { it.channel }).distinct()
+            .sortedByDescending { totals[it] ?: 0 }
+    }
     LazyColumn(Modifier.padding(horizontal = 18.dp)) {
         item {
             SectionTitle("Semua channel")
@@ -2430,9 +2510,9 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
                 modifier = Modifier.padding(bottom = 12.dp),
             )
         }
-        items(names) { name ->
+        items(names, key = { it }, contentType = { "channel" }) { name ->
             val channel = data.channels.firstOrNull { it.name == name }
-            val videos = data.reports.count { it.channel == name }
+            val videos = data.videoCountByChannel[name] ?: 0
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = CardWhite),
@@ -2480,9 +2560,7 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
                         )
                         // Label jujur: channel pending-saja/Rp0 jangan
                         // dilabeli "approved".
-                        val approvedHere = data.reports.count {
-                            it.channel == name && it.isApproved
-                        }
+                        val approvedHere = data.approvedCountByChannel[name] ?: 0
                         val pendingHere = pendingByChannel[name]?.size ?: 0
                         Text(
                             when {
@@ -2509,9 +2587,10 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
 private fun ChannelDetailScreen(data: ClipData, channelName: String) {
     var detailRow by remember { mutableStateOf<ReportRow?>(null) }
     detailRow?.let { VideoDetailDialog(it) { detailRow = null } }
-    val rows = data.reports.filter { it.channel == channelName }
-        .sortedByDescending { it.reportDate ?: LocalDate.MIN }
-    val approved = rows.filter { it.isApproved }
+    // visibleReports sudah upload terbaru di atas; filter mewarisi.
+    val rows = remember(data, channelName) { data.reportsOfChannel(channelName) }
+    val approved = remember(rows) { rows.filter { it.isApproved } }
+    val pendingHere = remember(rows) { rows.count { it.isPending } }
     val channel = data.channels.firstOrNull { it.name == channelName }
     LazyColumn(Modifier.padding(horizontal = 18.dp)) {
         item {
@@ -2534,7 +2613,7 @@ private fun ChannelDetailScreen(data: ClipData, channelName: String) {
                         fontSize = 30.sp,
                     )
                     Text(
-                        "${approved.size} approved • ${rows.count { it.isPending }} pending • ${rows.size} video tercatat",
+                        "${approved.size} approved • $pendingHere pending • ${rows.size} video tercatat",
                         color = Color.White.copy(alpha = 0.85f),
                         fontSize = 13.sp,
                     )
@@ -2556,9 +2635,28 @@ private fun ChannelDetailScreen(data: ClipData, channelName: String) {
         if (rows.isEmpty()) {
             item { WhiteCard { Text("Belum ada video tercatat", color = Muted) } }
         } else {
-            item {
-                WhiteCard {
-                    rows.forEachIndexed { index, row ->
+            itemsIndexed(
+                rows,
+                key = { _, row -> row.videoUrl.ifBlank { row.title + row.uploadStamp } },
+                contentType = { _, _ -> "income" },
+            ) { index, row ->
+                val shape = RoundedCornerShape(
+                    topStart = if (index == 0) 20.dp else 0.dp,
+                    topEnd = if (index == 0) 20.dp else 0.dp,
+                    bottomStart = if (index == rows.lastIndex) 20.dp else 0.dp,
+                    bottomEnd = if (index == rows.lastIndex) 20.dp else 0.dp,
+                )
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(CardWhite, shape)
+                        .padding(
+                            start = 18.dp,
+                            end = 18.dp,
+                            top = if (index == 0) 8.dp else 0.dp,
+                            bottom = if (index == rows.lastIndex) 8.dp else 0.dp,
+                        )
+                ) {
                         if ((row.estPayout ?: 0) > 0) {
                             IncomeRow(row, index, data.ytViewsOf(row))
                         } else {
@@ -2574,6 +2672,14 @@ private fun ChannelDetailScreen(data: ClipData, channelName: String) {
                                 Column(Modifier.weight(1f)) {
                                     Text(shortCampaign(row.campaign), fontWeight = FontWeight.SemiBold,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (row.uploadStamp.isNotBlank()) {
+                                        Text(
+                                            formatUploadStamp(row),
+                                            color = Muted, fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                     Text(
                                         "${formatDateShort(row.reportDate)} • ${row.platform.ifBlank { "platform" }} ${formatCount(row.views?.toLong())}" +
                                             (data.ytViewsOf(row)?.let { " • YT ${formatCount(it)}" } ?: ""),
@@ -2586,7 +2692,6 @@ private fun ChannelDetailScreen(data: ClipData, channelName: String) {
                                 StatusChip(row.status.ifBlank { "-" })
                             }
                         }
-                    }
                 }
             }
         }
