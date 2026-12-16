@@ -35,6 +35,9 @@ data class ReportRow(
     val uploadTime: String = "",
     val description: String = "",
     val thumbnailUrl: String = "",
+    /** Campaign Budget Habis: Views Berjalan hangus, est = yang sudah
+     *  Sedang/Berhasil Diproses saja, tidak naik lagi walau views naik. */
+    val budgetHabis: Boolean = false,
 ) {
     /**
      * Estimasi payout konten.com untuk jumlah views tertentu.
@@ -44,6 +47,8 @@ data class ReportRow(
      * Rp3,2/view di bawah 10 rb dan Rp6,4/view di atasnya).
      */
     fun projectedPayout(forViews: Long): Long? {
+        // Budget Habis: views tambahan tidak menghasilkan apa-apa.
+        if (budgetHabis) return estPayout ?: 0L
         val min = minCpm ?: return null
         val payMin = payAtMin ?: return null
         if (min <= 0 || forViews < min) return 0L
@@ -194,6 +199,9 @@ data class ClipData(
     /** Proyeksi payout satu baris bila view YT realtime masuk platform. */
     fun projectedOf(row: ReportRow): Long {
         val est = row.estPayout ?: 0
+        // Budget Habis: proyeksi = est aman, selisih view YT tidak
+        // menambah apa-apa (Views Berjalan hangus, CS 17 Des 2026).
+        if (row.budgetHabis) return est
         val yt = ytViewsOf(row)
         if (yt == null || !row.platform.equals("konten.com", ignoreCase = true)) {
             return est
@@ -203,6 +211,9 @@ data class ClipData(
         // Cadangan data lama sebelum pay_at terisi: rasio est/views
         // platform dikali view YT realtime. Jangan diam-diam sama
         // dengan est — itu yang membuat proyeksi = approved kemarin.
+        // Tanpa data CPM sama sekali (mis. Budget Habis yang tarifnya
+        // sengaja dikosongkan) tidak ada dasar proyeksi: pakai est.
+        if (row.minCpm == null && row.fullCpm == null) return est
         val views = (row.views ?: 0).toLong()
         return if (est > 0 && views > 0) est * yt / views else est
     }
@@ -345,12 +356,18 @@ object Api {
                     uploadTime = o.optString("upload_time"),
                     description = o.optString("description"),
                     thumbnailUrl = o.optString("thumbnail_url"),
+                    budgetHabis = o.optBoolean("budget_habis", false) ||
+                        o.optString("budget_habis").equals("true", true),
                 )
                 // Est mentah platform nyangkut di angka awal submit/
                 // approval; est berjalan = views konten x tarif tier.
                 // Ambil yang terbesar supaya kartu/total tidak basi
                 // walau API/database masih menyimpan angka lama.
-                val estTier = if (parsedRow.platform.equals("konten.com", true)) {
+                // KECUALI Budget Habis: est kartu (Sedang/Berhasil
+                // Diproses) adalah angka final, views x tarif justru
+                // menghitung Views Berjalan yang hangus.
+                val estTier = if (!parsedRow.budgetHabis &&
+                    parsedRow.platform.equals("konten.com", true)) {
                     parsedRow.projectedPayout((parsedRow.views ?: 0).toLong()) ?: 0L
                 } else 0L
                 add(if (estTier > (parsedRow.estPayout ?: 0L)) {

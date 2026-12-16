@@ -1332,6 +1332,10 @@ private fun IncomeRow(row: ReportRow, colorIndex: Int, ytViews: Long? = null) {
             )
             Spacer(Modifier.height(4.dp))
             StatusChip(row.status)
+            if (row.budgetHabis) {
+                Spacer(Modifier.height(4.dp))
+                StatusChip("Budget Habis")
+            }
         }
     }
 }

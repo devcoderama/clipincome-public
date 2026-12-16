@@ -51,6 +51,10 @@ function send(res, code, obj) { res.status(code).json(obj); }
 // 55335x4,8=265608, Teh 33977x6,4=217452, Miranda 671x4=2684.
 function effectiveEst(r) {
   const est = Number(r.est_payout) || 0;
+  // Budget Habis: Views Berjalan hangus tidak dibayar (CS konten.com
+  // 17 Des 2026). Est tersimpan = Sedang/Berhasil Diproses saja,
+  // angka final — jangan hitung ulang views x tarif.
+  if (r.budget_habis === true || r.budget_habis === 'true') return est;
   if (String(r.platform || '').toLowerCase() !== 'konten.com') {
     return r.est_payout == null ? r.est_payout : est;
   }
@@ -226,7 +230,7 @@ module.exports = async (req, res) => {
         if (r.status >= 400) {
           // Kolom detail belum ada (migrasi 005 belum jalan): simpan
           // tanpa kolom baru, jangan gagalkan sinkron.
-          const stripped = rows.map(({ status_date, payout_date, description, thumbnail_url, ...rest }) => rest);
+          const stripped = rows.map(({ status_date, payout_date, description, thumbnail_url, budget_habis, ...rest }) => rest);
           r = await sb('/rest/v1/pub_reports?on_conflict=user_id,video_id',
             { method: 'POST', body: JSON.stringify(stripped) });
         }

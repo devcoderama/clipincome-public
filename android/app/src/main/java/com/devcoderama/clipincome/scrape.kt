@@ -88,8 +88,13 @@ const val SCRAPE_JS = """
     if(cand.length>1)title=cand.slice(1).sort(function(x,y){return y.length-x.length;})[0];
     else if(cand.length===1)title=cand[0];
     seen[vid]=1;
+    // Label Budget Habis di kartu: Views Berjalan hangus, Est Payout
+    // kartu (Sedang/Berhasil Diproses, Rp- bila kosong) angka final.
+    var budgetHabis=/budget\s*habis/i.test(joined);
     reports.push({video_url:href,video_id:vid,campaign:campaign,channel:channel,
-      title:title,views:views,status:status,est_payout:us?null:est,
+      title:title,views:views,status:status,
+      est_payout:us?null:(budgetHabis?(est||0):est),
+      budget_habis:budgetHabis,
       est_text:moneyMatch});
   }
   // Strategi A: anchor tautan video.
@@ -206,6 +211,10 @@ fun buildIngestPayload(platform: String, rawJsResult: String): ScrapeResult {
         if (!r.isNull("est_payout")) {
             row.put("est_payout", r.optLong("est_payout"))
             payoutSum += r.optLong("est_payout")
+        }
+        if (r.optBoolean("budget_habis", false)) {
+            row.put("budget_habis", true)
+            if (r.isNull("est_payout")) row.put("est_payout", 0)
         }
         reports.put(row)
     }
@@ -354,6 +363,42 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
         }
         return null
     }
+    // Budget Habis: label itu tampil di kartu analitik konten.com
+    // (17 Des 2026 semua kartu Karomah). Field persisnya di respons
+    // tracked-videos belum terkonfirmasi (fixture 13 Des tidak
+    // memuatnya), jadi deteksi dari nilai string mana pun di item
+    // (termasuk objek bersarang campaign/display_status) yang
+    // memuat "budget habis", atau boolean budget_exhausted sejenis.
+    // Bukan mengarang field: labelnya dicari di data asli respons.
+    fun isBudgetHabis(node: Any?, depth: Int = 0): Boolean {
+        if (node == null || depth > 4) return false
+        return when (node) {
+            is String -> node.contains("budget habis", true) ||
+                node.contains("budget_exhausted", true) ||
+                node.contains("budget exhausted", true)
+            is org.json.JSONObject -> {
+                val keys = node.keys()
+                var found = false
+                while (!found && keys.hasNext()) {
+                    val k = keys.next()
+                    val v = node.opt(k)
+                    found = (v == true && (k.contains("budget", true) &&
+                        (k.contains("habis", true) || k.contains("exhaust", true) ||
+                            k.contains("ended", true) || k.contains("closed", true)))) ||
+                        isBudgetHabis(v, depth + 1)
+                }
+                found
+            }
+            is org.json.JSONArray -> {
+                var found = false
+                for (i in 0 until node.length()) {
+                    if (isBudgetHabis(node.opt(i), depth + 1)) { found = true; break }
+                }
+                found
+            }
+            else -> false
+        }
+    }
     val reports = org.json.JSONArray()
     var payoutSum = 0L
     for (i in 0 until items.length()) {
@@ -419,10 +464,19 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
             "estimated_earnings", "reward") ?: 0L
         row.put("est_payout", est)
         payoutSum += est
+        // Budget Habis: est mentah platform = yang sudah Sedang/
+        // Berhasil Diproses (angka aman final). Views Berjalan
+        // hangus tidak dibayar (CS Sofia 17 Des 2026), jadi est
+        // TIDAK dihitung ulang views x tarif di bawah, dan tarif
+        // CPM tidak dikirim supaya API/aplikasi tidak menghitung
+        // ulang dari data tersimpan. Approved Rp0 tetap Approved
+        // (kartu Rp- memang sah), bukan diturunkan Pending.
+        val budgetHabis = isBudgetHabis(o)
+        if (budgetHabis) row.put("budget_habis", true)
         // Approved tanpa est belum terbukti dibayar (baru submit /
         // masih review tapi field status bilang approved): perlakukan
         // Pending sampai sinkron berikutnya membawa est > 0.
-        if (status == "Approved" && est == 0L) {
+        if (status == "Approved" && est == 0L && !budgetHabis) {
             status = "Pending"
             row.put("status", status)
         }
@@ -444,7 +498,7 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
             "minimum_views", "min_views_to_approve", "approval_min_views")
         val cpmGross = pickDouble(o, "cpm_at_approval", "cpm_at_submit",
             "cpm", "rate_per_1000", "cpm_rate")
-        if (minViewsRaw != null && minViewsRaw > 0) {
+        if (!budgetHabis && minViewsRaw != null && minViewsRaw > 0) {
             val fullViews = minViewsRaw
             val submitViews = if (fullViews >= 5_000) fullViews / 10 else fullViews
             val adaTierPenuh = fullViews > submitViews
