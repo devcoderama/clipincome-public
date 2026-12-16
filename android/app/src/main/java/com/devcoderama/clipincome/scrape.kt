@@ -58,6 +58,9 @@ const val SCRAPE_JS = """
   }
   var seen={},reports=[];
   function parseCard(card,vid,href){
+    // Kartu analitik sering tanpa anchor: id asli ada di thumbnail
+    // i.ytimg.com/vi/ID atau atribut lain di dalam kartu.
+    if(/^syn_/.test(vid)){var real=idFromElement(card);if(real)vid=real;}
     var lines=txt(card).split('\n').map(function(s){return s.trim();}).filter(Boolean);
     var joined=lines.join(' | ');
     var status=(joined.match(statusRe)||[])[1]||'Pending';
@@ -116,7 +119,11 @@ const val SCRAPE_JS = """
   });
   // Strategi B: kartu terkecil berstatus (tanpa anchor video pun terbaca).
   var statusHits=0;
-  if(reports.length===0){
+  // Selalu jalan (bukan hanya saat anchor kosong): kartu Budget Habis
+  // di analitik adalah sumber label + est aman final, sedangkan API
+  // tracked-videos terbukti tidak membawa label itu (17 Des 2026
+  // Karomah tetap kehitung penuh di HP Rams sesudah v0.1.19).
+  if(true){
     var els=Array.prototype.slice.call(
       document.querySelectorAll('div,li,article,tr,section'));
     var qualifying=els.filter(function(el){
@@ -139,6 +146,10 @@ const val SCRAPE_JS = """
       if(vid&&seen[vid])return;
       if(!vid){
         var t=txt(el);
+        // Sudah ada kartu ber-id asli: kartu sintetis hanya diambil
+        // bila berlabel Budget Habis (buat koreksi campaign), sisanya
+        // sampah scrape yang dulu mengotori database.
+        if(reports.length>0&&!/budget\s*habis/i.test(t))return;
         var ch=(t.match(/@[\w.\-]+/)||[''])[0];
         var first=t.split('\n').map(function(x){return x.trim();}).filter(Boolean)[0]||'';
         var key=first+'|'+ch;
@@ -245,6 +256,55 @@ fun buildIngestPayload(platform: String, rawJsResult: String): ScrapeResult {
             "${debug.optInt("status_hits")} kartu berstatus"
     } else "tanpa info debug"
     return ScrapeResult(payload, reports.length(), payoutText, loginWall, debugText)
+}
+
+
+/**
+ * Gabung koreksi Budget Habis dari kartu analitik ke payload API.
+ * API tracked-videos tidak terbukti membawa label Budget Habis dan
+ * est mentahnya bisa memuat Views Berjalan yang hangus; kartu
+ * analitik menampilkan label + Est Payout aman (Sedang/Berhasil
+ * Diproses, Rp- = 0). Cocokkan per video_id asli; kartu sintetis
+ * syn_* hanya dipakai sebagai penanda campaign: semua baris API
+ * campaign yang sama ditandai budget_habis + tarif dikosongkan,
+ * est baris yang tidak cocok id TIDAK diubah (tidak mengarang).
+ */
+fun mergeBudgetHabis(api: ScrapeResult, analytic: ScrapeResult?): ScrapeResult {
+    if (analytic == null) return api
+    val apiReports = api.payload.optJSONArray("reports") ?: return api
+    val anReports = analytic.payload.optJSONArray("reports")
+        ?: return api
+    val byId = mutableMapOf<String, org.json.JSONObject>()
+    val habisCampaigns = mutableSetOf<String>()
+    for (i in 0 until anReports.length()) {
+        val r = anReports.getJSONObject(i)
+        if (!r.optBoolean("budget_habis", false)) continue
+        val vid = r.optString("video_id")
+        if (vid.isNotBlank() && !vid.startsWith("syn_")) byId[vid] = r
+        r.optString("campaign").trim().lowercase()
+            .takeIf { it.isNotBlank() }?.let { habisCampaigns.add(it) }
+    }
+    if (byId.isEmpty() && habisCampaigns.isEmpty()) return api
+    var corrected = 0
+    for (i in 0 until apiReports.length()) {
+        val row = apiReports.getJSONObject(i)
+        val card = byId[row.optString("video_id")]
+        val campaignHabis = row.optString("campaign").trim().lowercase() in habisCampaigns
+        if (card == null && !campaignHabis) continue
+        row.put("budget_habis", true)
+        for (k in listOf("min_cpm", "full_cpm", "pay_at_min", "pay_at_full")) {
+            row.put(k, org.json.JSONObject.NULL)
+        }
+        if (card != null) {
+            // Est aman final dari kartu (0 bila Rp-).
+            row.put("est_payout",
+                if (card.isNull("est_payout")) 0 else card.optLong("est_payout"))
+            corrected++
+        }
+    }
+    return ScrapeResult(api.payload, api.videoCount, api.payoutText,
+        false, api.debugText + " | budget_habis terkoreksi $corrected kartu" +
+            " | campaign habis ${habisCampaigns.size}")
 }
 
 // ---- Jalur utama konten.com: API langsung (ide Rams) ----
@@ -629,10 +689,37 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
     val payload = org.json.JSONObject()
         .put("platform", platform)
         .put("reports", reports)
+    // Debug bentuk respons (nama field + nilai field status/budget
+    // saja, tanpa token/deskripsi): dikirim ke pub_crash supaya
+    // field Budget Habis asli ketahuan dari sinkron berikutnya.
+    val firstItem = items.optJSONObject(0)
+    val fieldKeys = if (firstItem != null) {
+        val ks = mutableListOf<String>()
+        val it = firstItem.keys()
+        while (it.hasNext()) ks.add(it.next())
+        ks.sorted().joinToString(",")
+    } else ""
+    val statusFields = StringBuilder()
+    for (i in 0 until minOf(items.length(), 3)) {
+        val o = items.optJSONObject(i) ?: continue
+        val it = o.keys()
+        while (it.hasNext()) {
+            val k = it.next()
+            if (Regex("(?i)budget|status|state|label|habis|exhaust|claim|paid|earn|indication")
+                    .containsMatchIn(k)) {
+                val v = o.opt(k)
+                if (v is String || v is Number || v is Boolean) {
+                    statusFields.append(k).append("=").append(v).append(";")
+                }
+            }
+        }
+        statusFields.append("|")
+    }
     return ScrapeResult(
         payload, reports.length(),
         if (payoutSum > 0) "Total estimasi Rp$payoutSum" else null,
-        false, "API gateway.konten.com tracked-videos",
+        false, "API gateway.konten.com tracked-videos keys=$fieldKeys" +
+            " statusfields=$statusFields",
     )
 }
 

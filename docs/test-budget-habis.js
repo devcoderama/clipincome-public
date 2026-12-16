@@ -143,3 +143,42 @@ const normal = effectiveEst({ platform: 'konten.com', views: 33964, est_payout: 
 assert.strictEqual(normal, Math.floor(33964 * 64000 / 10000));
 console.log('ALL PASS budget habis: total Karomah aman Rp' + sesudah +
   ', hangus Rp' + hangusTotal + ' tidak dihitung');
+
+// Mirror mergeBudgetHabis scrape.kt v0.1.20: kartu analitik Budget
+// Habis mengoreksi baris API per video_id (est aman + tarif null);
+// campaign habis menandai baris campaign sama tanpa mengubah est
+// baris yang id-nya tidak cocok.
+function mergeBudgetHabis(apiRows, cardRows) {
+  const byId = {}, campaigns = new Set();
+  for (const r of cardRows) {
+    if (!r.budget_habis) continue;
+    if (r.video_id && !r.video_id.startsWith('syn_')) byId[r.video_id] = r;
+    if (r.campaign) campaigns.add(r.campaign.trim().toLowerCase());
+  }
+  return apiRows.map(row => {
+    const card = byId[row.video_id];
+    const camp = campaigns.has((row.campaign || '').trim().toLowerCase());
+    if (!card && !camp) return row;
+    const out = { ...row, budget_habis: true, min_cpm: null, full_cpm: null,
+      pay_at_min: null, pay_at_full: null };
+    if (card) out.est_payout = card.est_payout ?? 0;
+    return out;
+  });
+}
+const apiRows = karomah.map((r, i) => ({ ...tarif, video_id: 'vid' + i,
+  campaign: 'Karomah Insani', views: r[1], est_payout: r[2] + r[3] }));
+const cardRows = karomah.map((r, i) => ({ video_id: 'vid' + i,
+  campaign: 'Karomah Insani', budget_habis: true, est_payout: r[2] }));
+const merged = mergeBudgetHabis(apiRows, cardRows);
+assert.strictEqual(merged.reduce((s, r) => s + effectiveEst(r), 0), amanTotal);
+assert.ok(merged.every(r => r.min_cpm === null && r.budget_habis));
+// Kartu sintetis saja: campaign tertandai, est tidak dikarang.
+const synth = mergeBudgetHabis(apiRows.slice(0, 1),
+  [{ video_id: 'syn_x', campaign: 'Karomah Insani', budget_habis: true, est_payout: 0 }]);
+assert.strictEqual(synth[0].budget_habis, true);
+assert.strictEqual(synth[0].est_payout, apiRows[0].est_payout);
+// Campaign lain tidak ikut tertandai.
+const teh = mergeBudgetHabis([{ ...tarif, video_id: 't1', campaign: 'Teh Pucuk',
+  views: 33964, est_payout: 6115 }], cardRows);
+assert.strictEqual(teh[0].budget_habis, undefined);
+console.log('ALL PASS merge analitik v0.1.20');

@@ -530,6 +530,54 @@ fun ClipIncomeApp() {
                 handler.post { finishOnce(msg, !msg.contains("gagal")) }
             }.start()
         }
+        // Sesudah API konten.com: baca kartu analitik buat koreksi
+        // Budget Habis (label + est aman hanya ada di kartu itu),
+        // gabung, baru ingest. Gagal/timeout membaca analitik bukan
+        // alasan menggagalkan sinkron: ingest hasil API apa adanya.
+        fun analyticMergeThenIngest(apiResult: ScrapeResult) {
+            val wv = webViews[name]
+            if (wv == null) { ingestAndFinish(apiResult); return }
+            syncTarget = 70
+            syncStage = "Memeriksa Budget Habis…"
+            CrashReporter.report(context, "sync_debug", name, "api_shape",
+                apiResult.debugText, null)
+            wv.loadUrl("https://konten.com/clipper-analytic")
+            var tries = 0
+            var best: ScrapeResult? = null
+            fun tryScrape() {
+                if (finished || name !in syncing) return
+                tries++
+                wv.evaluateJavascript(
+                    "window.scrollBy(0, Math.floor(window.innerHeight*0.8));'ok'", null)
+                var cbDone = false
+                handler.postDelayed({
+                    if (!cbDone && !finished) {
+                        if (tries >= 6) {
+                            ingestAndFinish(mergeBudgetHabis(apiResult, best))
+                        } else tryScrape()
+                    }
+                }, 3_500)
+                wv.evaluateJavascript("($SCRAPE_JS)('$name')") { raw ->
+                    if (cbDone || finished) return@evaluateJavascript
+                    cbDone = true
+                    val r = runCatching {
+                        buildIngestPayload(name, raw ?: "null")
+                    }.getOrNull()
+                    if (r != null && r.videoCount > (best?.videoCount ?: 0)) best = r
+                    val habis = best?.payload?.optJSONArray("reports")?.let { arr ->
+                        (0 until arr.length()).any {
+                            arr.getJSONObject(it).optBoolean("budget_habis", false)
+                        }
+                    } ?: false
+                    if (tries >= 6 || (habis && tries >= 3)) {
+                        ingestAndFinish(mergeBudgetHabis(apiResult, best))
+                    } else {
+                        handler.postDelayed({ tryScrape() }, 1_500)
+                    }
+                }
+            }
+            handler.postDelayed({ tryScrape() }, 3_000)
+        }
         fun payoutInBackground(platform: String, wv: android.webkit.WebView) {
             if (platform != "konten.com") return
             handler.postDelayed({
@@ -646,9 +694,10 @@ fun ClipIncomeApp() {
                                 apiResult != null && apiResult.videoCount > 0 &&
                                     name != "konten.com" -> ingestAndFinish(apiResult)
                                 apiResult != null && apiResult.videoCount > 0 -> {
-                                    // Video tampil dulu hitungan detik;
-                                    // payout menyusul di latar.
-                                    ingestAndFinish(apiResult)
+                                    // Koreksi Budget Habis dari kartu
+                                    // analitik dulu, baru simpan; payout
+                                    // menyusul di latar.
+                                    analyticMergeThenIngest(apiResult)
                                 }
                                 else -> {
                                     apiError = (fetched.errorText ?: "API gagal") +
@@ -828,7 +877,7 @@ fun ClipIncomeApp() {
                     Text(
                         when {
                             selectedChannel != null -> selectedChannel!!
-                            tab == 0 -> "ClipIncome"
+                            tab == 0 -> "Cincome"
                             tab == 1 -> "Grafik"
                             tab == 2 -> "Channel"
                             tab == 3 -> "Belum Submit"
@@ -1182,7 +1231,7 @@ private fun TokenGateScreen(checking: Boolean, message: String?, onSave: () -> U
         contentAlignment = Alignment.Center,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("ClipIncome", fontWeight = FontWeight.Bold, fontSize = 26.sp, color = Ink)
+            Text("Cincome", fontWeight = FontWeight.Bold, fontSize = 26.sp, color = Ink)
             Spacer(Modifier.height(8.dp))
             Text(
                 "Masukkan token akses kamu untuk memakai aplikasi ini.",
@@ -1427,7 +1476,7 @@ private fun HomeScreen(data: ClipData) {
                     Text("Database belum siap", fontWeight = FontWeight.Bold)
                     Text(
                         "Server sudah jalan, tapi database Supabase khusus " +
-                            "ClipIncome publik belum dibuat, jadi data masih kosong. " +
+                            "Cincome belum dibuat, jadi data masih kosong. " +
                             "Login akun campaign tetap bisa di Lainnya → Akun Campaign.",
                         color = Muted, fontSize = 13.sp,
                     )
@@ -2924,10 +2973,10 @@ private fun SettingsScreen(
             }
             SectionTitle("Tentang")
             WhiteCard {
-                Text("ClipIncome ${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold)
+                Text("Cincome ${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold)
                 Text(
                     "Catatan penghasilan clipping konten.com + Ternak Klip. " +
-                        "Tampilan mengikuti referensi iSpend; data dari API ClipIncome.",
+                        "Tampilan mengikuti referensi iSpend; data dari API Cincome.",
                     color = Muted, fontSize = 13.sp,
                 )
             }
