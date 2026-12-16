@@ -521,7 +521,7 @@ fun ClipIncomeApp() {
                     Api.token = prefs.getString("api_token", "") ?: ""
                     val savedMsg = Api.ingest(result.payload)
                     check(!savedMsg.contains("belum siap", true) &&
-                        !savedMsg.contains("0 laporan")) {
+                        !Regex("""(^|\D)0 laporan""").containsMatchIn(savedMsg)) {
                         "data tidak tersimpan di server ($savedMsg)"
                     }
                     "Sinkron $name berhasil: ${result.videoCount} video" +
