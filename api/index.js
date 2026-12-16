@@ -50,7 +50,7 @@ function send(res, code, obj) { res.status(code).json(obj); }
 // pay_at_full/full_cpm. Cocok persis angka live: 110233x4,8=529118,
 // 55335x4,8=265608, Teh 33977x6,4=217452, Miranda 671x4=2684.
 function effectiveEst(r) {
-  const est = Number(r.est_payout) || 0;
+  const est = Math.max(0, Number(r.est_payout) || 0);
   // Budget Habis: Views Berjalan hangus tidak dibayar (CS konten.com
   // 17 Des 2026). Est tersimpan = Sedang/Berhasil Diproses saja,
   // angka final — jangan hitung ulang views x tarif.
@@ -205,9 +205,52 @@ module.exports = async (req, res) => {
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
       // Baris sintetis syn_* dari fallback scrape tidak pernah
       // disimpan lagi (campaign teks views, channel/views kosong).
+      // Guard persisten Budget Habis (17 Des 2026): baris tersimpan
+      // yang sudah terkunci aman (budget_habis, atau tarif CPM null
+      // sesudah koreksi kartu analitik) TIDAK boleh dihidupkan lagi
+      // oleh sinkron berikutnya yang membawa est tier views x tarif
+      // (Views Berjalan hangus). Tanpa guard ini koreksi server
+      // sekali jalan tertimpa sinkron berikutnya: Rp1.329.256 balik
+      // Rp4.057.335 di HP Rams 05:15. Sentinel est_payout=-1 dari
+      // aplikasi = campaign habis, est aman per video tidak terbaca
+      // di kartu: pertahankan est tersimpan (0 bila belum ada).
+      const existingRes = await sb(
+        `/rest/v1/pub_reports?user_id=eq.${user}&select=video_id,est_payout,min_cpm,pay_at_min,status,platform&limit=1000`);
+      const existing = {};
+      for (const r of (existingRes.json || [])) existing[r.video_id] = r;
+      const lockedSafe = r => r &&
+        String(r.platform || '').toLowerCase() === 'konten.com' &&
+        (r.budget_habis === true ||
+        r.budget_habis === 'true' ||
+        (r.min_cpm == null && r.pay_at_min == null &&
+          (r.status === 'Approved' || r.status === 'Paid')));
       const rawRows = (body.reports || []).slice(0, 200)
         .filter(r => !String(r.video_id || '').startsWith('syn_'))
-        .map(r => ({
+        .map(r => {
+          const prev = existing[r.video_id];
+          const habis = r.budget_habis === true || r.budget_habis === 'true';
+          if (lockedSafe(prev) || habis) {
+            const prevEst = prev ? (Number(prev.est_payout) || 0) : null;
+            let est;
+            if (Number(r.est_payout) < 0) est = prevEst ?? 0;
+            else if (habis && prevEst != null && lockedSafe(prev)) {
+              // Est aman final tidak naik lagi sesudah Budget Habis;
+              // kartu salah baca (Views Berjalan) tidak boleh
+              // menaikkan angka terkunci.
+              est = Math.min(Number(r.est_payout) || 0, prevEst);
+            } else if (!habis && lockedSafe(prev)) est = prevEst;
+            else est = Number(r.est_payout) || 0;
+            return {
+              ...r, user_id: user, budget_habis: true,
+              min_cpm: null, full_cpm: null,
+              pay_at_min: null, pay_at_full: null,
+              est_payout: est,
+              channel: (r.channel && String(r.channel).trim() &&
+                String(r.channel).trim().toLowerCase() !== 'null')
+                ? r.channel : 'Channel tidak diketahui',
+            };
+          }
+          return ({
         ...r, user_id: user,
         // Budget Habis: paksa tarif null sebelum upsert supaya tarif
         // lama di DB tertimpa walau kolom budget_habis belum ada
@@ -225,7 +268,8 @@ module.exports = async (req, res) => {
         channel: (r.channel && String(r.channel).trim() &&
           String(r.channel).trim().toLowerCase() !== 'null')
           ? r.channel : 'Channel tidak diketahui',
-      }));
+          });
+        });
       // PostgREST bulk upsert menolak baris dengan set kunci berbeda
       // (PGRST102) — samakan kunci semua baris, yang kosong diisi null.
       const allKeys = [...new Set(rawRows.flatMap(r => Object.keys(r)))];

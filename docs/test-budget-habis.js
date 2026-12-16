@@ -182,3 +182,93 @@ const teh = mergeBudgetHabis([{ ...tarif, video_id: 't1', campaign: 'Teh Pucuk',
   views: 33964, est_payout: 6115 }], cardRows);
 assert.strictEqual(teh[0].budget_habis, undefined);
 console.log('ALL PASS merge analitik v0.1.20');
+
+// ---- v0.1.21: regresi sinkron Rams 17 Des 05:15 balik Rp4.057.335 ----
+// Penyebab: buildIngestPayload membuang kartu syn_* Budget Habis
+// sebelum merge (merge terima 0 kartu), dan merge campaign-saja
+// tidak menurunkan est tier. Fix: syn_* habis dipertahankan buat
+// merge, matching channel+views, sentinel est=-1, guard server
+// mengunci baris aman dari sinkron berikutnya.
+function mergeV21(apiRows, cardRows) {
+  const cards = cardRows.filter(r => r.budget_habis);
+  const campaigns = new Set(cards.map(r => (r.campaign || '').trim().toLowerCase())
+    .filter(c => c && c !== 'budget habis'));
+  const used = new Set();
+  const normH = v => String(v || '').trim().toLowerCase().replace(/^@/, '');
+  return apiRows.map(row => {
+    let best = -1, bestScore = 0;
+    cards.forEach((card, idx) => {
+      if (used.has(idx)) return;
+      const score =
+        (card.video_id && !card.video_id.startsWith('syn_') &&
+          card.video_id === row.video_id) ? 100 :
+        (normH(card.channel) && normH(card.channel) === normH(row.channel) &&
+          row.views > 0 && card.views === row.views) ? 90 :
+        (row.views > 0 && card.views === row.views &&
+          cards.filter(c => c.views === row.views).length === 1) ? 80 : 0;
+      if (score > bestScore) { bestScore = score; best = idx; }
+    });
+    const card = best >= 0 ? cards[best] : null;
+    if (card) used.add(best);
+    const camp = campaigns.has((row.campaign || '').trim().toLowerCase());
+    if (!card && !camp && !row.budget_habis) return row;
+    const out = { ...row, budget_habis: true, min_cpm: null, full_cpm: null,
+      pay_at_min: null, pay_at_full: null };
+    out.est_payout = card ? (card.est_payout ?? 0) : -1;
+    return out;
+  });
+}
+// Kartu syn_* channel+views (bentuk nyata analitik tanpa id asli)
+const channels = ['faktaunik-v7','klipviral-d1b','klipasik-z7p','klipheboh-f8q',
+  'mediareactor','kliprameid','klipmantul-n3d','klipgokil-y3i','kliphoreid'];
+const apiV21 = karomah.map((r, i) => ({ ...tarif, video_id: 'vid' + i,
+  campaign: 'Karomah Insani', channel: channels[i % channels.length],
+  views: r[1], est_payout: Math.floor(r[1] * 4.8) }));
+const cardV21 = karomah.map((r, i) => ({ video_id: 'syn_' + i,
+  campaign: 'Karomah Insani', channel: '@' + channels[i % channels.length],
+  views: r[1], budget_habis: true, est_payout: r[2] }));
+const mergedV21 = mergeV21(apiV21, cardV21);
+assert.strictEqual(mergedV21.reduce((s, r) => s + r.est_payout, 0), amanTotal);
+// Campaign-saja tanpa kartu cocok -> sentinel -1, bukan est tier
+const campOnly = mergeV21(apiV21.slice(0, 1),
+  [{ video_id: 'syn_x', campaign: 'Karomah Insani', channel: '@lain',
+     views: 999, budget_habis: true, est_payout: 123 }]);
+assert.strictEqual(campOnly[0].est_payout, -1);
+// Guard server mirror api/index.js ingest
+function guardIngest(prev, r) {
+  const locked = prev && prev.platform === 'konten.com' &&
+    (prev.budget_habis === true ||
+      (prev.min_cpm == null && prev.pay_at_min == null &&
+        (prev.status === 'Approved' || prev.status === 'Paid')));
+  const habis = r.budget_habis === true;
+  if (!locked && !habis) return { ...r, est_payout: effectiveEst(r) };
+  const prevEst = prev ? (Number(prev.est_payout) || 0) : null;
+  let est;
+  if (Number(r.est_payout) < 0) est = prevEst ?? 0;
+  else if (habis && prevEst != null && locked) est = Math.min(Number(r.est_payout) || 0, prevEst);
+  else if (!habis && locked) est = prevEst;
+  else est = Number(r.est_payout) || 0;
+  return { ...r, budget_habis: true, min_cpm: null, full_cpm: null,
+    pay_at_min: null, pay_at_full: null, est_payout: est };
+}
+// Simulasi sinkron penuh DUA KALI: DB terkunci aman, aplikasi
+// (versi lama sekalipun) mengirim est tier + tarif lagi.
+let db = mergedV21.map(r => ({ ...r, status: 'Approved' }));
+for (let sync = 0; sync < 2; sync++) {
+  db = db.map((prev, i) => guardIngest(prev, apiV21[i]));
+  assert.strictEqual(db.reduce((s, r) => s + effectiveEst(r), 0), amanTotal,
+    'sinkron ke-' + (sync + 1) + ' tidak boleh menghidupkan hangus');
+  assert.ok(db.every(r => r.min_cpm === null));
+}
+// Sentinel mempertahankan est aman tersimpan
+assert.strictEqual(guardIngest(db[0], campOnly[0]).est_payout, karomah[0][2]);
+// Video normal tetap naik est-nya
+const tehPrev = { platform: 'konten.com', status: 'Approved',
+  min_cpm: 1000, pay_at_min: 3200, est_payout: 6115 };
+assert.strictEqual(guardIngest(tehPrev, { ...tarif, platform: 'konten.com',
+  min_cpm: 1000, pay_at_min: 3200, full_cpm: 10000, pay_at_full: 64000,
+  views: 33964, est_payout: 6115 }).est_payout,
+  Math.floor(33964 * 64000 / 10000));
+// Deteksi end_cause terisi ada di scrape.kt v0.1.21 (mirror JS
+// di atas masih v0.1.19, tidak mencakupnya).
+console.log('ALL PASS v0.1.21 merge syn + guard persisten 2x sinkron');

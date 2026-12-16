@@ -563,13 +563,28 @@ fun ClipIncomeApp() {
                     val r = runCatching {
                         buildIngestPayload(name, raw ?: "null")
                     }.getOrNull()
-                    if (r != null && r.videoCount > (best?.videoCount ?: 0)) best = r
+                    fun habisCount(x: ScrapeResult?): Int =
+                        x?.payload?.optJSONArray("reports")?.let { arr ->
+                            (0 until arr.length()).count {
+                                arr.getJSONObject(it).optBoolean("budget_habis", false)
+                            }
+                        } ?: 0
+                    // Terbaik = kartu Budget Habis terbanyak (bukan
+                    // videoCount: kartu syn_* dulu dibuang sehingga
+                    // best selalu null dan merge tidak pernah jalan).
+                    if (r != null && (habisCount(r) > habisCount(best) ||
+                            (habisCount(r) == habisCount(best) &&
+                                r.videoCount > (best?.videoCount ?: 0)))) best = r
                     val habis = best?.payload?.optJSONArray("reports")?.let { arr ->
                         (0 until arr.length()).any {
                             arr.getJSONObject(it).optBoolean("budget_habis", false)
                         }
                     } ?: false
                     if (tries >= 6 || (habis && tries >= 3)) {
+                        CrashReporter.report(context, "sync_debug", name,
+                            "analytic_shape",
+                            "tries=$tries best=${best?.debugText} " +
+                                "videoCount=${best?.videoCount}", null)
                         ingestAndFinish(mergeBudgetHabis(apiResult, best))
                     } else {
                         handler.postDelayed({ tryScrape() }, 1_500)

@@ -70,10 +70,11 @@ const val SCRAPE_JS = """
     else status='Pending';
     var moneyAll=joined.match(/Rp\s?[\d.,]+|\${'$'}\s?[\d.,]+/g)||[];
     var moneyMatch=null;
-    var labelled=joined.match(/(?:estimasi|payout|pendapatan|penghasilan|earnings?)[^R$]{0,30}(Rp\s?[\d.,]+|\${'$'}\s?[\d.,]+)/i);
+    var labelled=joined.match(/(?:est\.?\s*payout|estimasi|payout|pendapatan|penghasilan|earnings?)[^R$]{0,30}(Rp\s?[\d.,]+|Rp\s*-|\${'$'}\s?[\d.,]+)/i);
     if(labelled)moneyMatch=labelled[1];
     else if(moneyAll.length)moneyMatch=moneyAll[moneyAll.length-1];
     var est=moneyMatch?parseNum(moneyMatch,us):null;
+    if(moneyMatch&&/Rp\s*-/.test(moneyMatch))est=0;
     var views=null;
     var vm=joined.match(/([\d][\d.,]*\s?(?:rb|jt|k|m)?)\s*(?:views?|ditonton|tayangan)/i)
       ||joined.match(/(?:views?|ditonton|tayangan)\s*[:\-]?\s*([\d][\d.,]*\s?(?:rb|jt|k|m)?)/i);
@@ -82,7 +83,9 @@ const val SCRAPE_JS = """
     var chm=joined.match(/@[\w.\-]+/);
     if(chm)channel=chm[0];
     var cand=lines.filter(function(l){
-      return l.length>=4&&!statusRe.test(l)&&!/^Rp|^\${'$'}/.test(l)
+      return l.length>=4&&!statusRe.test(l)&&!/budget\s*habis/i.test(l)
+        &&!/^(est\.?\s*payout|views?\s*berjalan|sedang\s*diproses|berhasil\s*diproses)/i.test(l)
+        &&!/^Rp|^\${'$'}/.test(l)
         &&!/view|ditonton|tayangan/i.test(l)&&!/^\d{1,2}[\/\- ]\d{1,2}[\/\- ]\d{2,4}$/.test(l)
         &&l!==channel&&!/^(estimasi|payout|pendapatan|penghasilan)$/i.test(l);
     });
@@ -142,6 +145,20 @@ const val SCRAPE_JS = """
     // campaign+channel sama; views TIDAK masuk hash supaya id awet.
     var synthCount={};
     leaves.forEach(function(el){
+      // Leaf terkecil bisa cuma sub-blok status+Budget Habis+est,
+      // tanpa campaign/channel/views. Panjat ancestor (teks tetap
+      // seukuran satu kartu) supaya merge bisa cocokkan kartu ke
+      // baris API per channel+views / campaign.
+      if(/budget\s*habis/i.test(txt(el))){
+        var anc=el;
+        for(var up=0;up<6&&anc.parentElement;up++){
+          var candAnc=anc.parentElement, ct=txt(candAnc);
+          if(ct.length>2000)break;
+          anc=candAnc;
+          if(/@[\w.\-]+/.test(ct)&&/views?|ditonton/i.test(ct))break;
+        }
+        el=anc;
+      }
       var vid=idFromElement(el);
       if(vid&&seen[vid])return;
       if(!vid){
@@ -206,7 +223,14 @@ fun buildIngestPayload(platform: String, rawJsResult: String): ScrapeResult {
         // menetap di database dan tampil sebagai grup channel palsu.
         // Pratinjau lokal saja; sinkron yang hanya menghasilkan syn_*
         // dianggap gagal baca halaman, bukan sukses menyimpan sampah.
-        if (r.optString("video_id").startsWith("syn_")) continue
+        // syn_* Budget Habis dipertahankan khusus buat mergeBudgetHabis:
+        // kartu analitik tanpa id asli adalah satu-satunya sumber
+        // label+est aman. Server tetap memfilter syn_* saat ingest,
+        // jadi baris ini tidak pernah tersimpan sebagai laporan.
+        // (Bug v0.1.20: syn_* dibuang di sini, merge menerima 0 kartu,
+        // sinkron Rams 17 Des 05:15 balik Rp4.057.335.)
+        if (r.optString("video_id").startsWith("syn_") &&
+            !r.optBoolean("budget_habis", false)) continue
         val row = org.json.JSONObject()
             .put("platform", platform)
             .put("video_url", r.optString("video_url"))
@@ -274,23 +298,58 @@ fun mergeBudgetHabis(api: ScrapeResult, analytic: ScrapeResult?): ScrapeResult {
     val apiReports = api.payload.optJSONArray("reports") ?: return api
     val anReports = analytic.payload.optJSONArray("reports")
         ?: return api
-    val byId = mutableMapOf<String, org.json.JSONObject>()
+    fun normHandle(v: String) = v.trim().lowercase().removePrefix("@")
+    val habisCards = mutableListOf<org.json.JSONObject>()
     val habisCampaigns = mutableSetOf<String>()
     for (i in 0 until anReports.length()) {
         val r = anReports.getJSONObject(i)
         if (!r.optBoolean("budget_habis", false)) continue
-        val vid = r.optString("video_id")
-        if (vid.isNotBlank() && !vid.startsWith("syn_")) byId[vid] = r
+        habisCards.add(r)
         r.optString("campaign").trim().lowercase()
-            .takeIf { it.isNotBlank() }?.let { habisCampaigns.add(it) }
+            .takeIf { it.isNotBlank() && it != "budget habis" }
+            ?.let { habisCampaigns.add(it) }
     }
-    if (byId.isEmpty() && habisCampaigns.isEmpty()) return api
+    if (habisCards.isEmpty()) return api
+    // Cocokkan kartu ke baris API: video_id asli > channel+views >
+    // views unik di campaign habis. Kartu analitik tidak membawa id
+    // asli (syn_*), jadi channel+views adalah jalur utamanya.
+    val usedCards = mutableSetOf<Int>()
+    fun findCard(row: org.json.JSONObject): org.json.JSONObject? {
+        val vid = row.optString("video_id")
+        val channel = normHandle(row.optString("channel"))
+        val views = if (row.isNull("views")) -1L else row.optLong("views")
+        var bestIdx = -1
+        var bestScore = 0
+        for ((idx, card) in habisCards.withIndex()) {
+            if (idx in usedCards) continue
+            val cardVid = card.optString("video_id")
+            val cardChannel = normHandle(card.optString("channel"))
+            val cardViews = if (card.isNull("views")) -1L else card.optLong("views")
+            val score = when {
+                cardVid.isNotBlank() && !cardVid.startsWith("syn_") &&
+                    cardVid == vid -> 100
+                channel.isNotBlank() && cardChannel == channel &&
+                    views > 0 && cardViews == views -> 90
+                views > 0 && cardViews == views &&
+                    habisCards.count {
+                        !it.isNull("views") && it.optLong("views") == views
+                    } == 1 -> 80
+                else -> 0
+            }
+            if (score > bestScore) { bestScore = score; bestIdx = idx }
+        }
+        if (bestIdx < 0) return null
+        usedCards.add(bestIdx)
+        return habisCards[bestIdx]
+    }
     var corrected = 0
+    var campaignOnly = 0
     for (i in 0 until apiReports.length()) {
         val row = apiReports.getJSONObject(i)
-        val card = byId[row.optString("video_id")]
+        val card = findCard(row)
         val campaignHabis = row.optString("campaign").trim().lowercase() in habisCampaigns
-        if (card == null && !campaignHabis) continue
+        if (card == null && !campaignHabis &&
+            !row.optBoolean("budget_habis", false)) continue
         row.put("budget_habis", true)
         for (k in listOf("min_cpm", "full_cpm", "pay_at_min", "pay_at_full")) {
             row.put(k, org.json.JSONObject.NULL)
@@ -300,10 +359,18 @@ fun mergeBudgetHabis(api: ScrapeResult, analytic: ScrapeResult?): ScrapeResult {
             row.put("est_payout",
                 if (card.isNull("est_payout")) 0 else card.optLong("est_payout"))
             corrected++
+        } else {
+            // Campaign habis tapi kartu per-video tidak cocok: est
+            // tier di baris ini memuat Views Berjalan hangus, TIDAK
+            // boleh dikirim apa adanya. Sentinel -1 = server
+            // mempertahankan est aman tersimpan (0 bila belum ada).
+            row.put("est_payout", -1)
+            campaignOnly++
         }
     }
     return ScrapeResult(api.payload, api.videoCount, api.payoutText,
-        false, api.debugText + " | budget_habis terkoreksi $corrected kartu" +
+        false, api.debugText + " | kartu budget_habis ${habisCards.size}" +
+            " terkoreksi $corrected campaign-saja $campaignOnly" +
             " | campaign habis ${habisCampaigns.size}")
 }
 
@@ -450,7 +517,12 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
         return when (node) {
             is String -> {
                 val v = norm(node)
+                // end_cause terisi = earning video ini sudah berakhir
+                // (field asli tracked-videos, terlihat di debug sinkron
+                // 17 Des 05:14; nilainya tidak tertangkap regex lama).
+                (ctx.contains("end cause") && v.isNotBlank()) ||
                 v.contains("budget habis") || v.contains("budget exhausted") ||
+                v.split(" ").any { it in setOf("habis", "exhausted", "depleted") } ||
                     // Enum pada key budget/campaign, mis.
                     // budget_status:"exhausted", campaign:{status:"selesai"}.
                     // Nilai harus persis enum (atau key status/state/label)
@@ -700,12 +772,14 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
         ks.sorted().joinToString(",")
     } else ""
     val statusFields = StringBuilder()
-    for (i in 0 until minOf(items.length(), 3)) {
+    for (i in 0 until minOf(items.length(), 30)) {
         val o = items.optJSONObject(i) ?: continue
         val it = o.keys()
         while (it.hasNext()) {
             val k = it.next()
-            if (Regex("(?i)budget|status|state|label|habis|exhaust|claim|paid|earn|indication")
+            if ((i < 3 && Regex("(?i)budget|status|state|label|habis|exhaust|claim|paid|earn|indication")
+                    .containsMatchIn(k)) ||
+                Regex("(?i)end_cause|earning_stopped|balance_deducted|budget|habis|exhaust")
                     .containsMatchIn(k)) {
                 val v = o.opt(k)
                 if (v is String || v is Number || v is Boolean) {
