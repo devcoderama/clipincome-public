@@ -215,6 +215,12 @@ fun buildIngestPayload(platform: String, rawJsResult: String): ScrapeResult {
         if (r.optBoolean("budget_habis", false)) {
             row.put("budget_habis", true)
             if (r.isNull("est_payout")) row.put("est_payout", 0)
+            // Tarif lama di DB wajib tertimpa null: tanpa ini API/
+            // aplikasi menghitung ulang views x tarif dan Views
+            // Berjalan hangus ikut terhitung (terbukti v0.1.18).
+            for (k in listOf("min_cpm", "full_cpm", "pay_at_min", "pay_at_full")) {
+                row.put(k, org.json.JSONObject.NULL)
+            }
         }
         reports.put(row)
     }
@@ -370,29 +376,68 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
     // (termasuk objek bersarang campaign/display_status) yang
     // memuat "budget habis", atau boolean budget_exhausted sejenis.
     // Bukan mengarang field: labelnya dicari di data asli respons.
-    fun isBudgetHabis(node: Any?, depth: Int = 0): Boolean {
-        if (node == null || depth > 4) return false
+    fun isBudgetHabis(node: Any?, depth: Int = 0, ctx: String = ""): Boolean {
+        if (node == null || depth > 5) return false
+        // Normalisasi: camelCase dipecah, _/- jadi spasi, huruf kecil.
+        // "budget_habis"/"BudgetHabis"/"BUDGET-EXHAUSTED" semua jadi
+        // "budget habis"/"budget exhausted".
+        fun norm(s: String): String = s
+            .replace(Regex("([a-z0-9])([A-Z])"), "$1 $2")
+            .lowercase().replace(Regex("[_\\-]+"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        val habisWords = setOf("habis", "exhausted", "depleted", "ended",
+            "completed", "closed", "selesai", "finished")
         return when (node) {
-            is String -> node.contains("budget habis", true) ||
-                node.contains("budget_exhausted", true) ||
-                node.contains("budget exhausted", true)
+            is String -> {
+                val v = norm(node)
+                v.contains("budget habis") || v.contains("budget exhausted") ||
+                    // Enum pada key budget/campaign, mis.
+                    // budget_status:"exhausted", campaign:{status:"selesai"}.
+                    // Nilai harus persis enum (atau key status/state/label)
+                    // supaya judul campaign biasa tidak ikut tertandai.
+                    ((ctx.contains("budget") || ctx.contains("campaign")) &&
+                        (v in habisWords ||
+                            (Regex("(^| )(status|state|label)( |$)").containsMatchIn(ctx) &&
+                                v.split(" ").any { it in habisWords })))
+            }
+            is Boolean -> node && (
+                (ctx.contains("budget") && habisWords.any { ctx.contains(it) }) ||
+                    (ctx.contains("campaign") &&
+                        listOf("ended", "closed", "finished", "completed", "selesai")
+                            .any { ctx.contains(it) }))
+            is Number -> node.toDouble() == 0.0 && ctx.contains("budget") &&
+                listOf("remaining", "left", "tersisa", "sisa").any { ctx.contains(it) }
             is org.json.JSONObject -> {
                 val keys = node.keys()
                 var found = false
                 while (!found && keys.hasNext()) {
                     val k = keys.next()
                     val v = node.opt(k)
-                    found = (v == true && (k.contains("budget", true) &&
-                        (k.contains("habis", true) || k.contains("exhaust", true) ||
-                            k.contains("ended", true) || k.contains("closed", true)))) ||
-                        isBudgetHabis(v, depth + 1)
+                    val kNorm = norm(k)
+                    val childCtx = if (ctx.isEmpty()) kNorm else "$ctx $kNorm"
+                    found = when {
+                        // budget_exhausted_at terisi = sudah habis.
+                        v is String && v.isNotBlank() &&
+                            kNorm.contains("budget") &&
+                            (kNorm.contains("exhaust") || kNorm.contains("habis")) &&
+                            kNorm.contains("at") -> true
+                        // budget_available/budget_active false.
+                        v == false && kNorm.contains("budget") &&
+                            (kNorm.contains("available") || kNorm.contains("active")) -> true
+                        // Sisa budget "0" sebagai string.
+                        v is String && v.trim().toDoubleOrNull() == 0.0 &&
+                            childCtx.contains("budget") &&
+                            listOf("remaining", "left", "tersisa", "sisa")
+                                .any { childCtx.contains(it) } -> true
+                        else -> isBudgetHabis(v, depth + 1, childCtx)
+                    }
                 }
                 found
             }
             is org.json.JSONArray -> {
                 var found = false
                 for (i in 0 until node.length()) {
-                    if (isBudgetHabis(node.opt(i), depth + 1)) { found = true; break }
+                    if (isBudgetHabis(node.opt(i), depth + 1, ctx)) { found = true; break }
                 }
                 found
             }
@@ -472,7 +517,16 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
         // ulang dari data tersimpan. Approved Rp0 tetap Approved
         // (kartu Rp- memang sah), bukan diturunkan Pending.
         val budgetHabis = isBudgetHabis(o)
-        if (budgetHabis) row.put("budget_habis", true)
+        if (budgetHabis) {
+            row.put("budget_habis", true)
+            // Eksplisit null supaya tarif lama di DB tertimpa walau
+            // kolom budget_habis belum ada (migrasi 006 belum jalan):
+            // tanpa tarif, effectiveEst/projected tidak bisa
+            // menghitung Views Berjalan yang hangus.
+            for (k in listOf("min_cpm", "full_cpm", "pay_at_min", "pay_at_full")) {
+                row.put(k, org.json.JSONObject.NULL)
+            }
+        }
         // Approved tanpa est belum terbukti dibayar (baru submit /
         // masih review tapi field status bilang approved): perlakukan
         // Pending sampai sinkron berikutnya membawa est > 0.

@@ -209,6 +209,14 @@ module.exports = async (req, res) => {
         .filter(r => !String(r.video_id || '').startsWith('syn_'))
         .map(r => ({
         ...r, user_id: user,
+        // Budget Habis: paksa tarif null sebelum upsert supaya tarif
+        // lama di DB tertimpa walau kolom budget_habis belum ada
+        // (migrasi 006 belum jalan) — tanpa tarif, effectiveEst di
+        // bawah dan di aplikasi tidak menghitung Views Berjalan
+        // hangus. Est = angka aman mentah platform.
+        ...(r.budget_habis === true || r.budget_habis === 'true'
+          ? { min_cpm: null, full_cpm: null, pay_at_min: null, pay_at_full: null }
+          : {}),
         // Simpan est hasil hitung tier bila lebih besar dari est
         // mentah platform (yang nyangkut di angka awal).
         est_payout: effectiveEst(r),

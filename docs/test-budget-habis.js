@@ -4,16 +4,45 @@
 // Berhasil Diproses, Views Berjalan hangus Rp2.475.367 tidak dihitung.
 const assert = require('assert');
 
-function isBudgetHabis(node, depth = 0) {
-  if (node == null || depth > 4) return false;
+// Mirror isBudgetHabis scrape.kt v0.1.19 (konteks key diteruskan).
+function isBudgetHabis(node, depth = 0, ctx = '') {
+  if (node == null || depth > 5) return false;
+  const norm = s => String(s).replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const habisWords = ['habis', 'exhausted', 'depleted', 'ended',
+    'completed', 'closed', 'selesai', 'finished'];
   if (typeof node === 'string') {
-    return /budget habis|budget_exhausted|budget exhausted/i.test(node);
+    const v = norm(node);
+    return v.includes('budget habis') || v.includes('budget exhausted') ||
+      ((ctx.includes('budget') || ctx.includes('campaign')) &&
+        (habisWords.includes(v) ||
+          (/(^| )(status|state|label)( |$)/.test(ctx) &&
+            v.split(' ').some(w => habisWords.includes(w)))));
   }
-  if (Array.isArray(node)) return node.some(v => isBudgetHabis(v, depth + 1));
+  if (typeof node === 'boolean') {
+    return node && ((ctx.includes('budget') && habisWords.some(w => ctx.includes(w))) ||
+      (ctx.includes('campaign') &&
+        ['ended', 'closed', 'finished', 'completed', 'selesai'].some(w => ctx.includes(w))));
+  }
+  if (typeof node === 'number') {
+    return node === 0 && ctx.includes('budget') &&
+      ['remaining', 'left', 'tersisa', 'sisa'].some(w => ctx.includes(w));
+  }
+  if (Array.isArray(node)) return node.some(v => isBudgetHabis(v, depth + 1, ctx));
   if (typeof node === 'object') {
-    return Object.entries(node).some(([k, v]) =>
-      (v === true && /budget/i.test(k) && /habis|exhaust|ended|closed/i.test(k)) ||
-      isBudgetHabis(v, depth + 1));
+    return Object.entries(node).some(([k, v]) => {
+      const kNorm = norm(k);
+      const childCtx = ctx ? ctx + ' ' + kNorm : kNorm;
+      if (typeof v === 'string' && v.trim() && kNorm.includes('budget') &&
+        (kNorm.includes('exhaust') || kNorm.includes('habis')) &&
+        kNorm.includes('at')) return true;
+      if (v === false && kNorm.includes('budget') &&
+        (kNorm.includes('available') || kNorm.includes('active'))) return true;
+      if (typeof v === 'string' && v.trim() !== '' && Number(v) === 0 &&
+        childCtx.includes('budget') &&
+        ['remaining', 'left', 'tersisa', 'sisa'].some(w => childCtx.includes(w))) return true;
+      return isBudgetHabis(v, depth + 1, childCtx);
+    });
   }
   return false;
 }
@@ -73,6 +102,41 @@ assert.ok(isBudgetHabis({ display_status: 'Budget Habis' }));
 assert.ok(isBudgetHabis({ campaign: { status_label: 'budget habis' } }));
 assert.ok(isBudgetHabis({ budget_exhausted: true }));
 assert.ok(!isBudgetHabis({ display_status: 'approved', campaign_title: 'Teh Pucuk' }));
+// Bentuk enum yang lolos v0.1.18 (gagal di HP Rams 17 Des 02:08):
+assert.ok(isBudgetHabis({ status: 'budget_habis' }));
+assert.ok(isBudgetHabis({ display_status: 'BudgetHabis' }));
+assert.ok(isBudgetHabis({ budget_status: 'exhausted' }));
+assert.ok(isBudgetHabis({ budget_state: 'habis' }));
+assert.ok(isBudgetHabis({ remaining_budget: 0 }));
+assert.ok(isBudgetHabis({ budget_remaining: 0 }));
+assert.ok(isBudgetHabis({ sisa_budget: '0' }));
+assert.ok(isBudgetHabis({ budget: { remaining: 0 } }));
+assert.ok(isBudgetHabis({ campaign: { status: 'selesai' } }));
+assert.ok(isBudgetHabis({ campaign_status: 'finished' }));
+assert.ok(isBudgetHabis({ campaign: { is_ended: true } }));
+assert.ok(isBudgetHabis({ budget_exhausted_at: '2026-12-17T00:00:00Z' }));
+assert.ok(isBudgetHabis({ budget_available: false }));
+// Video normal TIDAK tertandai:
+assert.ok(!isBudgetHabis({ review_status: 'approved', display_status: 'approved',
+  campaign_title: 'Teh Pucuk Harum Lychee', budget_remaining: 20,
+  campaign: { status: 'active', title: 'Teh Pucuk' } }));
+assert.ok(!isBudgetHabis({ status: 'pending', campaign: { status: 'active' },
+  remaining_budget: 1500000 }));
+assert.ok(!isBudgetHabis({ campaign_title: 'Promo Selesai Besok', status: 'approved' }));
+assert.ok(!isBudgetHabis({ budget_exhausted: false, campaign_ended: false }));
+// Ingest API: budget_habis memaksa tarif null (mirror api/index.js)
+function ingestRow(r) {
+  return { ...r, ...(r.budget_habis === true || r.budget_habis === 'true'
+    ? { min_cpm: null, full_cpm: null, pay_at_min: null, pay_at_full: null } : {}),
+    est_payout: effectiveEst(r) };
+}
+const bhRow = ingestRow({ ...tarif, views: 459317, est_payout: 277709, budget_habis: true });
+assert.strictEqual(bhRow.min_cpm, null);
+assert.strictEqual(bhRow.pay_at_full, null);
+assert.strictEqual(bhRow.est_payout, 277709);
+// Tanpa kolom budget_habis pun (migrasi belum jalan), tarif null
+// membuat effectiveEst data tersimpan = est aman mentah.
+assert.strictEqual(effectiveEst({ ...bhRow, budget_habis: undefined }), 277709);
 // Video normal tidak berubah: Teh Pucuk 33964 views est naik views x 6,4
 const normal = effectiveEst({ platform: 'konten.com', views: 33964, est_payout: 6115,
   min_cpm: 1000, pay_at_min: 3200, full_cpm: 10000, pay_at_full: 64000 });
