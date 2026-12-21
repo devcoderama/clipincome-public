@@ -1722,6 +1722,7 @@ private fun ChartsScreen(data: ClipData) {
             .groupBy({ it.first }, { it.second })
             .mapValues { (_, rows) -> pair(rows) }
             .entries.sortedBy { it.key }
+            .takeLast(7)
     }
     val byChannel = remember(data) {
         approved.groupBy { it.channel }
@@ -1783,7 +1784,7 @@ private fun ChartsScreen(data: ClipData) {
                     }
                 }
             }
-            SectionTitle("Per tanggal cair")
+            SectionTitle("Per tanggal cair (7 terakhir)")
             WhiteCard {
                 if (byPayout.isEmpty()) {
                     Text("Belum ada jadwal cair", color = Muted)
