@@ -31,7 +31,7 @@ const val SCRAPE_JS = """
   var bodyText=txt(document.body);
   var loginWall=/\/(login|signin|sign-in|masuk|auth)/i.test(location.pathname)
     ||/accounts\.google\.com/.test(location.hostname);
-  var statusRe=/(Approved|Disetujui|Pending|Menunggu(?:\s*Review)?|In Review|Rejected|Ditolak|Paid|Dibayar)/i;
+  var statusRe=/(Need\s*Action|Ditinjau|Campaign\s*Selesai|Tidak\s*Lolos|Menunggu\s*(?:Review|Diproses)|Approved|Disetujui|Pending|Menunggu|In Review|Rejected|Ditolak|Paid|Dibayar)/i;
   var idRe=/(?:shorts\/|watch\?v=|youtu\.be\/|embed\/|vi\/|reel\/|p\/|post\/|video\/)([A-Za-z0-9_-]{5,})/;
   var idAttrRe=/video[_-]?id["'=:\s]+([A-Za-z0-9_-]{5,})/i;
   function idFromString(s){
@@ -63,11 +63,17 @@ const val SCRAPE_JS = """
     if(/^syn_/.test(vid)){var real=idFromElement(card);if(real)vid=real;}
     var lines=txt(card).split('\n').map(function(s){return s.trim();}).filter(Boolean);
     var joined=lines.join(' | ');
-    var status=(joined.match(statusRe)||[])[1]||'Pending';
-    if(/ditolak|rejected/i.test(status))status='Rejected';
+    var status=(joined.match(statusRe)||[])[1]||'';
+    // Need Action/Rejected/Ditinjau/banding (Menunggu Review/Diproses
+    // sesudah ditolak) BUKAN Pending tab konten.com — dulu 5 kartu
+    // Need Action ikut terhitung Pending (8 vs 3, 23 Des 2026).
+    // Urutan: penolakan/banding dulu, baru approved/paid/pending.
+    if(/need\s*action|ditinjau|tidak\s*lolos|ditolak|rejected|menunggu\s*(review|diproses)/i.test(joined))status='Rejected';
+    else if(/campaign\s*selesai/i.test(joined))status='Campaign Selesai';
     else if(/dibayar|paid/i.test(status))status='Paid';
     else if(/disetujui|approved/i.test(status))status='Approved';
-    else status='Pending';
+    else if(/pending|menunggu|in review/i.test(status))status='Pending';
+    else status='Tidak Diketahui';
     var moneyAll=joined.match(/Rp\s?[\d.,]+|\${'$'}\s?[\d.,]+/g)||[];
     var moneyMatch=null;
     var labelled=joined.match(/(?:est\.?\s*payout|estimasi|payout|pendapatan|penghasilan|earnings?)[^R$]{0,30}(Rp\s?[\d.,]+|Rp\s*-|\${'$'}\s?[\d.,]+)/i);
@@ -235,7 +241,7 @@ fun buildIngestPayload(platform: String, rawJsResult: String): ScrapeResult {
             .put("platform", platform)
             .put("video_url", r.optString("video_url"))
             .put("video_id", r.optString("video_id"))
-            .put("status", r.optString("status").ifBlank { "Pending" })
+            .put("status", r.optString("status").ifBlank { "Tidak Diketahui" })
         if (!r.isNull("campaign")) row.put("campaign", r.optString("campaign"))
         // Channel kosong tetap dikirim dengan fallback: video yang sudah
         // di-submit tidak boleh hilang dari aplikasi.
@@ -598,15 +604,32 @@ fun buildApiPayloadFromBody(platform: String, body: String): ScrapeResult? {
         // views tercapai, bukan lolos review — dulu video yang masih
         // Pending/review tercatat Approved gara-gara urutan ini.
         val statusRaw = pick(o, "review_status", "display_status", "status",
-            "metrics_status", "state") ?: "Pending"
+            "metrics_status", "state") ?: ""
+        // Semua field status digabung: kartu Need Action bisa membawa
+        // review_status="menunggu review" (banding) sementara status
+        // lain bilang rejected — ambil yang paling menentukan.
+        // Pending HANYA pending_review/pending normal (tab Pending
+        // konten.com); Need Action/Ditinjau/banding/Campaign Selesai
+        // dan status tak dikenal TIDAK boleh jadi Pending (bug
+        // 23 Des 2026: Pending aplikasi 8 vs konten.com 3).
+        val statusBlob = listOf("review_status", "display_status", "status",
+            "metrics_status", "state", "appeal_status", "banding_status")
+            .mapNotNull { pick(o, it) }.joinToString(" | ")
+            .ifBlank { statusRaw }
+        fun blobHas(vararg words: String) =
+            words.any { statusBlob.contains(it, true) }
         var status = when {
-            statusRaw.contains("pending", true) || statusRaw.contains("review", true) ||
-                statusRaw.contains("menunggu", true) -> "Pending"
-            statusRaw.contains("approv", true) || statusRaw.contains("setujui", true) -> "Approved"
-            statusRaw.contains("reject", true) || statusRaw.contains("tolak", true) -> "Rejected"
-            statusRaw.contains("paid", true) || statusRaw.contains("bayar", true) ||
+            blobHas("need_action", "need action", "reject", "tolak",
+                "tidak lolos", "ditinjau", "banding", "appeal",
+                "menunggu review", "menunggu diproses",
+                "menunggu_review", "menunggu_diproses") -> "Rejected"
+            blobHas("campaign selesai", "campaign_selesai",
+                "campaign ended", "campaign_ended") -> "Campaign Selesai"
+            blobHas("approv", "setujui") -> "Approved"
+            blobHas("paid", "bayar") ||
                 o.optBoolean("is_claimed", false) -> "Paid"
-            else -> "Pending"
+            blobHas("pending", "menunggu", "in review", "in_review") -> "Pending"
+            else -> "Tidak Diketahui"
         }
         val row = org.json.JSONObject()
             .put("platform", platform)

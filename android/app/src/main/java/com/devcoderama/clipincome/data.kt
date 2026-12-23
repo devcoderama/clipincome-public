@@ -71,6 +71,9 @@ data class ReportRow(
     val isPending: Boolean = status.equals("Pending", ignoreCase = true)
     /** Sudah upload tapi belum di-submit ke platform (status laporan harian). */
     val isBelumSubmit: Boolean = status.contains("Belum Submit", ignoreCase = true)
+    /** Tidak lolos/dihapus/ditolak — disembunyikan dari semua daftar (sama pribadi). */
+    val isHiddenStatus: Boolean =
+        HIDDEN_STATUSES.any { status.contains(it, ignoreCase = true) }
     /** Tanggal yang dipakai buat hitungan bulan/cair: cair, lalu status, lalu laporan. */
     val incomeDate: LocalDate? = payoutDate ?: statusDate ?: reportDate
     /**
@@ -104,6 +107,7 @@ data class ReportRow(
     }
 }
 
+private val HIDDEN_STATUSES = listOf("Tidak Lolos", "Dihapus", "Rejected", "Ditolak")
 private val VIDEO_ID_REGEX = Regex("(?:shorts/|watch\\?v=|youtu\\.be/)([A-Za-z0-9_-]{6,})")
 private val UPLOAD_LOCAL_REGEX =
     Regex("""(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})""")
@@ -187,7 +191,9 @@ data class ClipData(
      * (approved/pending/belum submit/per channel) mewarisi urutan.
      * lazy: filter+sort SEKALI per ClipData, bukan per recomposition.
      */
-    val visibleReports: List<ReportRow> by lazy { reports.sortedNewestFirst() }
+    val visibleReports: List<ReportRow> by lazy {
+        reports.filter { !it.isHiddenStatus }.sortedNewestFirst()
+    }
 
     fun ytViewsOf(row: ReportRow): Long? = row.videoId?.let { ytViews[it] }
     /** Total view YouTube realtime video yang sudah di-submit (Approved + Pending). */
