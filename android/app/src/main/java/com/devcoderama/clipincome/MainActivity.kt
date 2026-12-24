@@ -100,6 +100,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.BorderStroke
 import java.time.LocalDate
 import java.time.LocalTime
 import kotlin.math.max
@@ -165,9 +166,21 @@ private val Green = Color(0xFF12B76A)
 private val Amber = Color(0xFFF79009)
 private val CardWhite
     get() = if (useWallpaper && wallpaperBitmap != null) {
-        currentPalette.surface.copy(alpha = 0.92f)
+        currentPalette.surface.copy(alpha = 0.55f)
     } else {
         currentPalette.surface
+    }
+
+/** Efek kaca: aktif hanya saat wallpaper custom menyala (Rams 25 Des 2026). */
+private val GlassActive get() = useWallpaper && wallpaperBitmap != null
+/** Kartu hero biru jadi kaca transparan di atas wallpaper. */
+private val HeroCard get() = if (GlassActive) Blue.copy(alpha = 0.38f) else Blue
+/** Garis tepi kaca tipis supaya kartu tetap terbaca di wallpaper ramai. */
+private val GlassBorder
+    get() = if (GlassActive) {
+        BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
+    } else {
+        null
     }
 
 private val CategoryColors = listOf(
@@ -879,7 +892,7 @@ fun ClipIncomeApp() {
                 Modifier
                     .fillMaxSize()
                     .background(
-                        if (currentPalette.dark) Color.Black.copy(alpha = 0.45f)
+                        if (currentPalette.dark) Color.Black.copy(alpha = 0.16f)
                         else Color.White.copy(alpha = 0.35f)
                     )
             )
@@ -1297,6 +1310,7 @@ private fun WhiteCard(content: @Composable () -> Unit) {
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = CardWhite),
+        border = GlassBorder,
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -1468,6 +1482,21 @@ private fun HomeScreen(data: ClipData) {
     val thisMonth = data.payout?.bulanIni?.takeIf { it > 0 }
         ?: thisMonthComputed.takeIf { it > 0 }
         ?: data.totalApproved
+    // Pendapatan hari ini / minggu ini (Senin-Minggu berjalan) dari
+    // tanggal status approved (cadangan tanggal laporan), bukan tanggal
+    // cair yang masih di masa depan. Permintaan Rams 25 Des 2026.
+    val weekStart = today.minusDays((today.dayOfWeek.value - 1).toLong())
+    val weekEnd = weekStart.plusDays(6)
+    val todayIncome = remember(data) {
+        approved.filter { (it.statusDate ?: it.reportDate) == today }
+            .sumOf { it.estPayout ?: 0 }
+    }
+    val weekIncome = remember(data) {
+        approved.filter {
+            val d = it.statusDate ?: it.reportDate
+            d != null && !d.isBefore(weekStart) && !d.isAfter(weekEnd)
+        }.sumOf { it.estPayout ?: 0 }
+    }
     val byPlatform = remember(data) {
         approved.groupBy { it.platform.ifBlank { "lainnya" } }
             .mapValues { (_, rows) -> rows.sumOf { it.estPayout ?: 0 } }
@@ -1500,7 +1529,8 @@ private fun HomeScreen(data: ClipData) {
             }
             Card(
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = Blue),
+                colors = CardDefaults.cardColors(containerColor = HeroCard),
+                border = GlassBorder,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(Modifier.padding(22.dp)) {
@@ -1555,10 +1585,53 @@ private fun HomeScreen(data: ClipData) {
                 }
             }
             Spacer(Modifier.height(14.dp))
+            // Kartu pendapatan hari ini / minggu ini / total (Rams 25 Des 2026).
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = CardWhite),
+                    border = GlassBorder,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text("Hari ini", color = Muted, fontSize = 12.sp)
+                        Text(formatRupiah(todayIncome), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    }
+                }
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = CardWhite),
+                    border = GlassBorder,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text("Minggu ini", color = Muted, fontSize = 12.sp)
+                        Text(formatRupiah(weekIncome), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    }
+                }
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = CardWhite),
+                    border = GlassBorder,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text("Total pendapatan", color = Muted, fontSize = 12.sp)
+                        Text(
+                            formatRupiah(data.totalApproved),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = Green,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Card(
                     shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(containerColor = CardWhite),
+                    border = GlassBorder,
                     modifier = Modifier.weight(1f),
                 ) {
                     Column(Modifier.padding(16.dp)) {
@@ -1865,6 +1938,47 @@ private fun PendingProgress(row: ReportRow, ytViews: Long?) {
     )
 }
 
+/** Muat bitmap dari daftar URL cadangan (thumbnail: hq -> mq -> default).
+ *  Rams 25 Des 2026: thumbnail tidak muncul karena satu URL gagal =
+ *  placeholder selamanya. Sekarang tiap URL dicoba 2x dengan UA browser,
+ *  redirect diikuti, status HTTP dicek, decode dari byte array. */
+private fun loadBitmapFrom(urls: List<String>): android.graphics.Bitmap? {
+    for (url in urls.distinct().filter { it.isNotBlank() }) {
+        repeat(2) {
+            val bmp = runCatching {
+                val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 15_000
+                conn.readTimeout = 20_000
+                conn.instanceFollowRedirects = true
+                conn.setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                )
+                conn.setRequestProperty("Accept", "image/avif,image/webp,image/*,*/*;q=0.8")
+                try {
+                    if (conn.responseCode !in 200..299) return@runCatching null
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    if (bytes.isEmpty()) null
+                    else BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull()
+            if (bmp != null) return bmp
+        }
+    }
+    return null
+}
+
+/** URL thumbnail cadangan dari yang paling tajam ke paling aman. */
+private fun thumbnailUrls(videoId: String): List<String> = listOf(
+    "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+    "https://i.ytimg.com/vi/$videoId/mqdefault.jpg",
+    "https://i.ytimg.com/vi/$videoId/sddefault.jpg",
+    "https://i.ytimg.com/vi/$videoId/default.jpg",
+)
+
 @Composable
 private fun VideoThumbnail(
     row: ReportRow,
@@ -1877,10 +1991,7 @@ private fun VideoThumbnail(
     LaunchedEffect(row.videoId, row.thumbnailUrl) {
         val id = row.videoId ?: return@LaunchedEffect
         bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                java.net.URL(row.thumbnailUrl.ifBlank { thumbnailUrl(id) })
-                    .openStream().use { android.graphics.BitmapFactory.decodeStream(it) }
-            }.getOrNull()
+            loadBitmapFrom(listOf(row.thumbnailUrl) + thumbnailUrls(id))
         }
     }
     Box(
@@ -1910,10 +2021,7 @@ private fun rememberBitmap(url: String?): android.graphics.Bitmap? {
     LaunchedEffect(url) {
         if (url.isNullOrBlank()) return@LaunchedEffect
         bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                java.net.URL(url).openStream()
-                    .use { android.graphics.BitmapFactory.decodeStream(it) }
-            }.getOrNull()
+            loadBitmapFrom(listOf(url))
         }
     }
     return bitmap
