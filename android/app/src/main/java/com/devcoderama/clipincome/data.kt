@@ -239,6 +239,14 @@ data class ClipData(
     val belumSubmit: List<ReportRow> by lazy {
         visibleReports.filter { it.isBelumSubmit }
     }
+    /** Video ditolak platform (Rejected/Ditolak/Need Action), terbaru di atas. */
+    val rejected: List<ReportRow> by lazy {
+        reports.filter {
+            it.status.contains("Rejected", true) ||
+                it.status.contains("Ditolak", true) ||
+                it.status.contains("Need Action", true)
+        }.sortedNewestFirst()
+    }
     val totalApproved: Long by lazy { approved.sumOf { it.estPayout ?: 0 } }
     /** Views video yang sudah di-submit (Approved + Pending), semua platform. */
     val totalViewsSubmitted: Long by lazy {

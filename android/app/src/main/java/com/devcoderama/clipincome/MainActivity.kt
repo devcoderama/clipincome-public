@@ -178,7 +178,7 @@ private val HeroCard get() = if (GlassActive) Blue.copy(alpha = 0.38f) else Blue
 /** Garis tepi kaca tipis supaya kartu tetap terbaca di wallpaper ramai. */
 private val GlassBorder
     get() = if (GlassActive) {
-        BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
+        BorderStroke(1.dp, Color.White.copy(alpha = 0.35f))
     } else {
         null
     }
@@ -420,6 +420,16 @@ fun ClipIncomeApp() {
     }
 
     LaunchedEffect(Unit) { load() }
+    // Popup update + izin notifikasi hanya sesudah token valid.
+    UpdateCheckPopup(enabled = tokenValid == true)
+    if (tokenValid == true) NotificationSetup()
+    LaunchedEffect(data) {
+        data?.let { d ->
+            if (tokenValid == true) {
+                Thread { checkSubmitReadyNotifications(context, d) }.start()
+            }
+        }
+    }
 
     // ---- Mesin sinkron platform (konten.com / Ternak Klip) ----
     // WebView per platform dipakai bersama login + sinkron tersembunyi;
@@ -893,10 +903,18 @@ fun ClipIncomeApp() {
                     .fillMaxSize()
                     .background(
                         if (currentPalette.dark) Color.Black.copy(alpha = 0.16f)
-                        else Color.White.copy(alpha = 0.35f)
+                        else Color.White.copy(alpha = 0.12f)
                     )
             )
         }
+    if (tokenValid != true) {
+        TokenGateScreen(
+            checking = tokenValid == null || loading,
+            message = tokenError,
+            onSave = { load() },
+        )
+        return@Box
+    }
     Scaffold(
         containerColor = Bg,
         topBar = {
@@ -1231,15 +1249,6 @@ fun ClipIncomeApp() {
             }
         }
 
-        // Gerbang token menutupi seluruh aplikasi (termasuk tab bawah)
-        // sampai token terverifikasi benar oleh API.
-        if (tokenValid != true) {
-            TokenGateScreen(
-                checking = tokenValid == null || loading,
-                message = tokenError,
-                onSave = { load() },
-            )
-        }
     }
 }
 
@@ -1272,6 +1281,8 @@ private fun TokenGateScreen(checking: Boolean, message: String?, onSave: () -> U
                     onValueChange = { tokenText = it },
                     label = { Text("Token akses") },
                     singleLine = true,
+                    visualTransformation =
+                        androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     isError = message == "Token akses salah",
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1291,6 +1302,223 @@ private fun TokenGateScreen(checking: Boolean, message: String?, onSave: () -> U
                     Text(if (checking) "Memeriksa token…" else "Simpan token")
                 }
             }
+        }
+    }
+}
+
+/** ---------- Update aplikasi + notifikasi ambang submit (Rams 25 Des 2026) ---------- */
+
+/** Bandingkan versi "0.2.30" > "0.2.29" per segmen angka. */
+private fun isNewerVersion(latest: String, current: String): Boolean {
+    fun parts(v: String) = v.filter { it.isDigit() || it == '.' }
+        .split('.').mapNotNull { it.toIntOrNull() }
+    val a = parts(latest); val b = parts(current)
+    for (i in 0 until maxOf(a.size, b.size)) {
+        val x = a.getOrElse(i) { 0 }; val y = b.getOrElse(i) { 0 }
+        if (x != y) return x > y
+    }
+    return false
+}
+
+private fun currentAppVersion(context: android.content.Context): String =
+    runCatching {
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0"
+    }.getOrDefault("0")
+
+/** Ambil JSON kecil dari URL (cek update); null bila gagal. */
+private fun fetchJson(url: String): org.json.JSONObject? = runCatching {
+    val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+    conn.connectTimeout = 10_000
+    conn.readTimeout = 15_000
+    conn.setRequestProperty("User-Agent", "ClipIncome-Android")
+    conn.setRequestProperty("Accept", "application/vnd.github+json")
+    try {
+        if (conn.responseCode !in 200..299) return@runCatching null
+        org.json.JSONObject(conn.inputStream.bufferedReader().readText())
+    } finally { conn.disconnect() }
+}.getOrNull()
+
+/**
+ * Notifikasi video Belum Submit yang views-nya sudah mencapai ambang
+ * submit (800, atau min CPM campaign bila lebih kecil). Satu video
+ * hanya dinotifikasi sekali (dicatat di prefs).
+ */
+fun checkSubmitReadyNotifications(context: android.content.Context, data: ClipData) {
+    val prefs = context.getSharedPreferences("clipincome", android.content.Context.MODE_PRIVATE)
+    val notified = prefs.getStringSet("notified_submit_ids", emptySet())!!.toMutableSet()
+    val nm = context.getSystemService(android.content.Context.NOTIFICATION_SERVICE)
+        as android.app.NotificationManager
+    if (android.os.Build.VERSION.SDK_INT >= 26) {
+        nm.createNotificationChannel(
+            android.app.NotificationChannel(
+                "submit_ready", "Siap submit",
+                android.app.NotificationManager.IMPORTANCE_HIGH,
+            ).apply { description = "Video mencapai ambang views untuk di-submit" }
+        )
+    }
+    var changed = false
+    for (row in data.belumSubmit) {
+        val id = row.videoId ?: row.videoUrl
+        if (id.isBlank()) continue
+        if (id in notified) continue
+        val views = maxOf((row.views ?: 0).toLong(), data.ytViewsOf(row) ?: 0L)
+        val threshold = minOf(800, row.minCpm ?: 800).toLong()
+        if (views < threshold) continue
+        val intent = android.content.Intent(
+            context, MainActivity::class.java,
+        ).apply { flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+            android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP }
+        val pending = android.app.PendingIntent.getActivity(
+            context, id.hashCode(), intent,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                android.app.PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = androidx.core.app.NotificationCompat.Builder(context, "submit_ready")
+            .setSmallIcon(android.R.drawable.stat_notify_more)
+            .setContentTitle("Siap submit: ${row.channel}")
+            .setContentText(
+                "${row.campaign} sudah ${formatCount(views)} views " +
+                    "(ambang ${formatCount(threshold)}). Submit sekarang bre!"
+            )
+            .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(
+                "${row.title}\n${row.campaign} • ${row.channel} sudah " +
+                    "${formatCount(views)} views (ambang submit " +
+                    "${formatCount(threshold)})."
+            ))
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+            .build()
+        runCatching { nm.notify(id.hashCode(), notif) }
+        notified.add(id)
+        changed = true
+    }
+    if (changed) prefs.edit().putStringSet("notified_submit_ids", notified).apply()
+}
+
+/** Cek berkala di background (30 menit) walau aplikasi tertutup. */
+class SubmitCheckWorker(
+    context: android.content.Context,
+    params: androidx.work.WorkerParameters,
+) : androidx.work.Worker(context, params) {
+    override fun doWork(): Result {
+        return try {
+            val data = run {
+                val prefs = applicationContext.getSharedPreferences(
+                    "clipincome", android.content.Context.MODE_PRIVATE)
+                Api.token = prefs.getString("api_token", "") ?: ""
+                if (Api.token.isBlank()) throw IllegalStateException("token kosong")
+                Api.fetch()
+            }
+            checkSubmitReadyNotifications(applicationContext, data)
+            Result.success()
+        } catch (e: Exception) {
+            Result.retry()
+        }
+    }
+}
+
+fun scheduleSubmitCheck(context: android.content.Context) {
+    val request = androidx.work.PeriodicWorkRequestBuilder<SubmitCheckWorker>(
+        30, java.util.concurrent.TimeUnit.MINUTES,
+    ).setConstraints(
+        androidx.work.Constraints.Builder()
+            .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
+            .build()
+    ).build()
+    androidx.work.WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+        "submit-ready-check",
+        androidx.work.ExistingPeriodicWorkPolicy.KEEP,
+        request,
+    )
+}
+
+/**
+ * Popup "Update tersedia": cek release latest sekali per buka aplikasi.
+ * Klik Update membuka browser ke halaman releases latest.
+ */
+@Composable
+private fun UpdateCheckPopup(enabled: Boolean) {
+    val context = LocalContext.current
+    var update by remember { mutableStateOf<Pair<String, String>?>(null) }
+    LaunchedEffect(enabled) {
+        if (!enabled) return@LaunchedEffect
+        Thread {
+            val found = run {
+                val json = fetchJson(
+                    "https://api.github.com/repos/devcoderama/" +
+                        "clipincome-public/releases/latest"
+                )
+                val latest = json?.optString("tag_name").orEmpty().removePrefix("v")
+                val url = json?.optString("html_url").orEmpty().ifBlank {
+                    "https://github.com/devcoderama/clipincome-public/releases/latest"
+                }
+                if (latest.isNotBlank() &&
+                    isNewerVersion(latest, currentAppVersion(context))
+                ) latest to url else null
+            }
+            if (found != null) {
+                val prefs = context.getSharedPreferences(
+                    "clipincome", android.content.Context.MODE_PRIVATE)
+                val dismissed = prefs.getString("dismissed_update_version", "")
+                if (found.first != dismissed) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        update = found
+                    }
+                }
+            }
+        }.start()
+    }
+    update?.let { (version, url) ->
+        AlertDialog(
+            onDismissRequest = { update = null },
+            title = { Text("Update tersedia") },
+            text = {
+                Text(
+                    "Versi $version sudah rilis (kamu pakai " +
+                        "${currentAppVersion(context)}). Update sekarang?"
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    update = null
+                    runCatching {
+                        context.startActivity(
+                            android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(url),
+                            )
+                        )
+                    }
+                }) { Text("Update") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    context.getSharedPreferences(
+                        "clipincome", android.content.Context.MODE_PRIVATE)
+                        .edit().putString("dismissed_update_version", version).apply()
+                    update = null
+                }) { Text("Nanti") }
+            },
+        )
+    }
+}
+
+/** Minta izin notifikasi (Android 13+) + jadwalkan cek background. */
+@Composable
+private fun NotificationSetup() {
+    val context = LocalContext.current
+    val launcher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { }
+    LaunchedEffect(Unit) {
+        scheduleSubmitCheck(context)
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context, android.Manifest.permission.POST_NOTIFICATIONS,
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            launcher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 }
@@ -1736,6 +1964,21 @@ private fun HomeScreen(data: ClipData) {
                     row, index,
                     isFirst = index == 0,
                     isLast = index == topApproved.lastIndex,
+                    ytViews = data.ytViewsOf(row),
+                )
+            }
+        }
+        if (data.rejected.isNotEmpty()) {
+            item { SectionTitle("Video ditolak (${data.rejected.size})") }
+            itemsIndexed(
+                data.rejected.take(20),
+                key = { _, row -> "rejected-" + row.videoUrl.ifBlank { row.title + row.uploadStamp } },
+                contentType = { _, _ -> "income" },
+            ) { index, row ->
+                IncomeRowCard(
+                    row, index,
+                    isFirst = index == 0,
+                    isLast = index == minOf(19, data.rejected.lastIndex),
                     ytViews = data.ytViewsOf(row),
                 )
             }
