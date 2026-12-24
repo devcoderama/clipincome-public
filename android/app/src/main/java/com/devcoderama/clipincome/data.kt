@@ -247,6 +247,10 @@ data class ClipData(
                 it.status.contains("Need Action", true)
         }.sortedNewestFirst()
     }
+    /** Video menunggu hasil banding (Ditinjau), terbaru di atas. */
+    val appeal: List<ReportRow> by lazy {
+        reports.filter { it.status.contains("Ditinjau", true) }.sortedNewestFirst()
+    }
     val totalApproved: Long by lazy { approved.sumOf { it.estPayout ?: 0 } }
     /** Views video yang sudah di-submit (Approved + Pending), semua platform. */
     val totalViewsSubmitted: Long by lazy {

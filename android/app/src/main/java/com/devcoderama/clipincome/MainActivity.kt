@@ -130,6 +130,32 @@ val Themes = listOf(
 
 var currentPalette by mutableStateOf(Themes[0])
 var wallpaperBitmap by mutableStateOf<android.graphics.Bitmap?>(null)
+/** Wallpaper gelap? Teks otomatis putih; wallpaper terang -> teks hitam. */
+var wallpaperDark by mutableStateOf(true)
+
+/** Hitung rata-rata kecerahan wallpaper (sampling grid) buat warna teks. */
+fun setWallpaper(bitmap: android.graphics.Bitmap?) {
+    wallpaperBitmap = bitmap
+    if (bitmap == null) return
+    var sum = 0.0
+    var count = 0
+    val stepX = maxOf(1, bitmap.width / 24)
+    val stepY = maxOf(1, bitmap.height / 24)
+    var y = 0
+    while (y < bitmap.height) {
+        var x = 0
+        while (x < bitmap.width) {
+            val px = bitmap.getPixel(x, y)
+            sum += 0.2126 * android.graphics.Color.red(px) +
+                0.7152 * android.graphics.Color.green(px) +
+                0.0722 * android.graphics.Color.blue(px)
+            count++
+            x += stepX
+        }
+        y += stepY
+    }
+    wallpaperDark = count == 0 || (sum / count) < 128.0
+}
 var useWallpaper by mutableStateOf(false)
 data class TargetItem(
     val id: String,
@@ -160,13 +186,25 @@ fun saveTargets(context: android.content.Context) {
 
 private val Blue get() = currentPalette.primary
 private val Bg get() = if (useWallpaper && wallpaperBitmap != null) Color.Transparent else currentPalette.bg
-private val Ink get() = currentPalette.ink
-private val Muted get() = currentPalette.muted
+private val Ink
+    get() = if (GlassActive) {
+        if (wallpaperDark) Color.White else Color(0xFF101418)
+    } else {
+        currentPalette.ink
+    }
+private val Muted
+    get() = if (GlassActive) {
+        if (wallpaperDark) Color.White.copy(alpha = 0.78f)
+        else Color(0xFF101418).copy(alpha = 0.68f)
+    } else {
+        currentPalette.muted
+    }
 private val Green = Color(0xFF12B76A)
 private val Amber = Color(0xFFF79009)
 private val CardWhite
     get() = if (useWallpaper && wallpaperBitmap != null) {
-        currentPalette.surface.copy(alpha = 0.55f)
+        if (wallpaperDark) Color.Black.copy(alpha = 0.38f)
+        else Color.White.copy(alpha = 0.45f)
     } else {
         currentPalette.surface
     }
@@ -203,14 +241,14 @@ class MainActivity : ComponentActivity() {
                     primary = currentPalette.primary,
                     background = currentPalette.bg,
                     surface = currentPalette.surface,
-                    onBackground = currentPalette.ink,
-                    onSurface = currentPalette.ink,
+                    onBackground = Ink,
+                    onSurface = Ink,
                     onPrimary = Color.White,
                 )
             ) {
                 // Teks tanpa warna eksplisit ikut warna ink tema (putih di tema gelap).
                 androidx.compose.runtime.CompositionLocalProvider(
-                    androidx.compose.material3.LocalContentColor provides currentPalette.ink
+                    androidx.compose.material3.LocalContentColor provides Ink
                 ) {
                     ClipIncomeApp()
                 }
@@ -315,7 +353,7 @@ fun ClipIncomeApp() {
         }
         val file = java.io.File(context.filesDir, "wallpaper.jpg")
         if (file.exists()) {
-            wallpaperBitmap = runCatching { decodeWallpaper(file.readBytes()) }.getOrNull()
+            setWallpaper(runCatching { decodeWallpaper(file.readBytes()) }.getOrNull())
         }
     }
     var data by remember { mutableStateOf<ClipData?>(null) }
@@ -902,7 +940,7 @@ fun ClipIncomeApp() {
                 Modifier
                     .fillMaxSize()
                     .background(
-                        if (currentPalette.dark) Color.Black.copy(alpha = 0.16f)
+                        if (wallpaperDark) Color.Black.copy(alpha = 0.16f)
                         else Color.White.copy(alpha = 0.12f)
                     )
             )
@@ -1844,13 +1882,8 @@ private fun HomeScreen(data: ClipData) {
                     modifier = Modifier.weight(1f),
                 ) {
                     Column(Modifier.padding(14.dp)) {
-                        Text("Total pendapatan", color = Muted, fontSize = 12.sp)
-                        Text(
-                            formatRupiah(data.totalApproved),
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp,
-                            color = Green,
-                        )
+                        Text("Bulan ini", color = Muted, fontSize = 12.sp)
+                        Text(formatRupiah(thisMonth), fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     }
                 }
             }
@@ -1863,8 +1896,13 @@ private fun HomeScreen(data: ClipData) {
                     modifier = Modifier.weight(1f),
                 ) {
                     Column(Modifier.padding(16.dp)) {
-                        Text("Bulan ini", color = Muted, fontSize = 13.sp)
-                        Text(formatRupiah(thisMonth), fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                        Text("Total pendapatan", color = Muted, fontSize = 13.sp)
+                        Text(
+                            formatRupiah(data.totalApproved),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            color = Green,
+                        )
                     }
                 }
                 Card(
@@ -1942,6 +1980,28 @@ private fun HomeScreen(data: ClipData) {
                     }
                 }
             }
+            if (data.appeal.isNotEmpty()) {
+                SectionTitle("Menunggu banding (${data.appeal.size})")
+                data.appeal.take(20).forEachIndexed { index, row ->
+                    IncomeRowCard(
+                        row, index,
+                        isFirst = index == 0,
+                        isLast = index == minOf(19, data.appeal.lastIndex),
+                        ytViews = data.ytViewsOf(row),
+                    )
+                }
+            }
+            if (data.rejected.isNotEmpty()) {
+                SectionTitle("Video ditolak (${data.rejected.size})")
+                data.rejected.take(20).forEachIndexed { index, row ->
+                    IncomeRowCard(
+                        row, index,
+                        isFirst = index == 0,
+                        isLast = index == minOf(19, data.rejected.lastIndex),
+                        ytViews = data.ytViewsOf(row),
+                    )
+                }
+            }
             SectionTitle("Penghasilan terbaru")
         }
         if (approved.isEmpty()) {
@@ -1964,21 +2024,6 @@ private fun HomeScreen(data: ClipData) {
                     row, index,
                     isFirst = index == 0,
                     isLast = index == topApproved.lastIndex,
-                    ytViews = data.ytViewsOf(row),
-                )
-            }
-        }
-        if (data.rejected.isNotEmpty()) {
-            item { SectionTitle("Video ditolak (${data.rejected.size})") }
-            itemsIndexed(
-                data.rejected.take(20),
-                key = { _, row -> "rejected-" + row.videoUrl.ifBlank { row.title + row.uploadStamp } },
-                contentType = { _, _ -> "income" },
-            ) { index, row ->
-                IncomeRowCard(
-                    row, index,
-                    isFirst = index == 0,
-                    isLast = index == minOf(19, data.rejected.lastIndex),
                     ytViews = data.ytViewsOf(row),
                 )
             }
@@ -2059,6 +2104,8 @@ private fun ChartsScreen(data: ClipData) {
         }
     }
 
+    var showAllCampaigns by remember { mutableStateOf(false) }
+    var showAllChannels by remember { mutableStateOf(false) }
     LazyColumn(Modifier.padding(horizontal = 18.dp)) {
         item {
             SectionTitle("Per campaign")
@@ -2069,7 +2116,8 @@ private fun ChartsScreen(data: ClipData) {
                     DonutChart(byCampaign.map { it.key to it.value.second })
                     Spacer(Modifier.height(16.dp))
                     val total = byCampaign.sumOf { it.value.second }.coerceAtLeast(1)
-                    byCampaign.forEachIndexed { index, (campaign, values) ->
+                    (if (showAllCampaigns) byCampaign else byCampaign.take(5))
+                        .forEachIndexed { index, (campaign, values) ->
                         Row(
                             Modifier
                                 .fillMaxWidth()
@@ -2098,6 +2146,14 @@ private fun ChartsScreen(data: ClipData) {
                             AmountPair(values.first, values.second)
                         }
                     }
+                }
+            }
+            if (byCampaign.size > 5) {
+                TextButton(onClick = { showAllCampaigns = !showAllCampaigns }) {
+                    Text(
+                        if (showAllCampaigns) "Sembunyikan"
+                        else "Lihat selengkapnya (${byCampaign.size - 5} lainnya)"
+                    )
                 }
             }
             SectionTitle("Per tanggal cair (7 terakhir)")
@@ -2140,7 +2196,8 @@ private fun ChartsScreen(data: ClipData) {
                 if (byChannel.isEmpty()) {
                     Text("Belum ada data approved", color = Muted)
                 } else {
-                    byChannel.forEachIndexed { index, (channel, values) ->
+                    (if (showAllChannels) byChannel else byChannel.take(5))
+                        .forEachIndexed { index, (channel, values) ->
                         Row(
                             Modifier
                                 .fillMaxWidth()
@@ -2154,6 +2211,14 @@ private fun ChartsScreen(data: ClipData) {
                             AmountPair(values.first, values.second)
                         }
                     }
+                }
+            }
+            if (byChannel.size > 5) {
+                TextButton(onClick = { showAllChannels = !showAllChannels }) {
+                    Text(
+                        if (showAllChannels) "Sembunyikan"
+                        else "Lihat selengkapnya (${byChannel.size - 5} lainnya)"
+                    )
                 }
             }
             Spacer(Modifier.height(28.dp))
@@ -3178,7 +3243,7 @@ private fun SettingsScreen(
                 if (bytes != null) {
                     val file = java.io.File(context.filesDir, "wallpaper.jpg")
                     file.writeBytes(bytes)
-                    wallpaperBitmap = decodeWallpaper(bytes)
+                    setWallpaper(decodeWallpaper(bytes))
                     useWallpaper = true
                     prefs.edit().putBoolean("use_wallpaper", true).apply()
                 }
@@ -3254,7 +3319,7 @@ private fun SettingsScreen(
                         }
                         Button(onClick = {
                             java.io.File(context.filesDir, "wallpaper.jpg").delete()
-                            wallpaperBitmap = null
+                            setWallpaper(null)
                             useWallpaper = false
                             prefs.edit().putBoolean("use_wallpaper", false).apply()
                         }) {
