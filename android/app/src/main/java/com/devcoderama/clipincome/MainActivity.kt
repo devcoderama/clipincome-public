@@ -251,6 +251,7 @@ class MainActivity : ComponentActivity() {
                     surface = currentPalette.surface,
                     onBackground = Ink,
                     onSurface = Ink,
+                    onSurfaceVariant = Muted,
                     onPrimary = Color.White,
                     surfaceContainer = DialogSurface,
                     surfaceContainerHigh = DialogSurface,
@@ -2653,6 +2654,7 @@ private fun VideoDetailDialog(
                     Column(Modifier.weight(1f)) {
                         Text(
                             detail?.channelTitle?.ifBlank { null } ?: row.channel,
+                            color = Ink,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -2670,11 +2672,42 @@ private fun VideoDetailDialog(
                 Spacer(Modifier.height(10.dp))
                 Text(
                     row.title.ifBlank { row.campaign },
+                    color = Ink,
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp,
                 )
                 VideoInfoBlock(row, ytViews)
                 if (row.isPending) PendingProgress(row, ytViews)
+                if (row.status.contains("Rejected", true) ||
+                    row.status.contains("Ditolak", true) ||
+                    row.status.contains("Need Action", true) ||
+                    row.status.contains("Ditinjau", true)
+                ) {
+                    Spacer(Modifier.height(12.dp))
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = Color(0xFFF04438).copy(alpha = 0.14f)
+                        ),
+                    ) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(
+                                "Alasan ditolak",
+                                color = Color(0xFFF04438),
+                                fontWeight = FontWeight.Bold, fontSize = 13.sp,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                row.reason.ifBlank {
+                                    "Alasan tidak ditampilkan di data aplikasi — " +
+                                        "cek detail video ini di konten.com, " +
+                                        "lalu sinkron ulang."
+                                },
+                                color = Ink, fontSize = 13.sp,
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(12.dp))
                 when {
                     loading && description == null ->
@@ -2691,10 +2724,11 @@ private fun VideoDetailDialog(
                     description != null -> {
                         Text(
                             "Deskripsi",
+                            color = Ink,
                             fontWeight = FontWeight.Bold, fontSize = 13.sp,
                         )
                         Spacer(Modifier.height(4.dp))
-                        Text(description, fontSize = 13.sp)
+                        Text(description, color = Ink, fontSize = 13.sp)
                     }
                     row.videoId == null -> Text(
                         "Deskripsi belum ada — sinkron ulang buat mengambilnya.",
@@ -3186,7 +3220,10 @@ private fun ChannelDetailScreen(data: ClipData, channelName: String) {
             Spacer(Modifier.height(6.dp))
             Card(
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = Blue),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (GlassActive) Blue.copy(alpha = 0.38f) else Blue
+                ),
+                border = GlassBorder,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(Modifier.padding(22.dp)) {

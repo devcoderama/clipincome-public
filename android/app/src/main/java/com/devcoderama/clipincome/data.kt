@@ -38,6 +38,8 @@ data class ReportRow(
     /** Campaign Budget Habis: Views Berjalan hangus, est = yang sudah
      *  Sedang/Berhasil Diproses saja, tidak naik lagi walau views naik. */
     val budgetHabis: Boolean = false,
+    /** Alasan ditolak/ditinjau dari platform (boleh kosong). */
+    val reason: String = "",
 ) {
     /**
      * Estimasi payout konten.com untuk jumlah views tertentu.
@@ -376,6 +378,7 @@ object Api {
                     thumbnailUrl = o.optString("thumbnail_url"),
                     budgetHabis = o.optBoolean("budget_habis", false) ||
                         o.optString("budget_habis").equals("true", true),
+                    reason = o.optString("reason"),
                 )
                 // Est mentah platform nyangkut di angka awal submit/
                 // approval; est berjalan = views konten x tarif tier.

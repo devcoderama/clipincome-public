@@ -68,7 +68,8 @@ const val SCRAPE_JS = """
     // sesudah ditolak) BUKAN Pending tab konten.com — dulu 5 kartu
     // Need Action ikut terhitung Pending (8 vs 3, 23 Des 2026).
     // Urutan: penolakan/banding dulu, baru approved/paid/pending.
-    if(/need\s*action|ditinjau|tidak\s*lolos|ditolak|rejected|menunggu\s*(review|diproses)/i.test(joined))status='Rejected';
+    if(/ditinjau/i.test(joined))status='Ditinjau';
+    else if(/need\s*action|tidak\s*lolos|ditolak|rejected|menunggu\s*(review|diproses)/i.test(joined))status='Rejected';
     else if(/campaign\s*selesai/i.test(joined))status='Campaign Selesai';
     else if(/dibayar|paid/i.test(status))status='Paid';
     else if(/disetujui|approved/i.test(status))status='Approved';
@@ -102,11 +103,17 @@ const val SCRAPE_JS = """
     seen[vid]=1;
     // Label Budget Habis di kartu: Views Berjalan hangus, Est Payout
     // kartu (Sedang/Berhasil Diproses, Rp- bila kosong) angka final.
+    // Alasan ditolak/ditinjau dari teks kartu (Rams 25 Des 2026).
+    var reasonLines=lines.filter(function(l){
+      return /alasan|ditolak karena|tidak memenuhi|pembayaran ditinjau|engagement|bot|spam|opening|hashtag tidak|brief|melanggar|sisa banding|ajukan banding/i.test(l)
+        && l.length>=8 && l.length<=300;
+    });
+    var reason=reasonLines.length?reasonLines.join(' — '):null;
     var budgetHabis=/budget\s*habis/i.test(joined);
     reports.push({video_url:href,video_id:vid,campaign:campaign,channel:channel,
       title:title,views:views,status:status,
       est_payout:us?null:(budgetHabis?(est||0):est),
-      budget_habis:budgetHabis,
+      budget_habis:budgetHabis,reason:reason,
       est_text:moneyMatch});
   }
   // Strategi A: anchor tautan video.
@@ -248,6 +255,8 @@ fun buildIngestPayload(platform: String, rawJsResult: String): ScrapeResult {
         row.put("channel", channelOrFallback(
             if (r.isNull("channel")) null else r.optString("channel")))
         if (!r.isNull("title")) row.put("title", r.optString("title"))
+        if (!r.isNull("reason") && r.optString("reason").isNotBlank())
+            row.put("reason", r.optString("reason"))
         if (!r.isNull("views")) row.put("views", r.optLong("views"))
         if (!r.isNull("est_payout")) {
             row.put("est_payout", r.optLong("est_payout"))

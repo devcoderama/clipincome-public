@@ -282,7 +282,7 @@ module.exports = async (req, res) => {
         if (r.status >= 400) {
           // Kolom detail belum ada (migrasi 005 belum jalan): simpan
           // tanpa kolom baru, jangan gagalkan sinkron.
-          const stripped = rows.map(({ status_date, payout_date, description, thumbnail_url, budget_habis, ...rest }) => rest);
+          const stripped = rows.map(({ status_date, payout_date, description, thumbnail_url, budget_habis, reason, ...rest }) => rest);
           r = await sb('/rest/v1/pub_reports?on_conflict=user_id,video_id',
             { method: 'POST', body: JSON.stringify(stripped) });
         }
