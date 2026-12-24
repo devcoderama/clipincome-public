@@ -221,6 +221,14 @@ private val GlassBorder
         null
     }
 
+/** Warna popup/dialog: gelap saat wallpaper gelap / tema gelap (Rams 25 Des). */
+private val DialogSurface
+    get() = if ((GlassActive && wallpaperDark) || (!GlassActive && currentPalette.dark)) {
+        Color(0xFF1A1F27)
+    } else {
+        currentPalette.surface
+    }
+
 private val CategoryColors = listOf(
     Color(0xFF0A6CFF), Color(0xFF12B76A), Color(0xFFF79009), Color(0xFF9B5DE5),
     Color(0xFFF15BB5), Color(0xFF00BBF9), Color(0xFFFEE440), Color(0xFFEF476F),
@@ -244,6 +252,10 @@ class MainActivity : ComponentActivity() {
                     onBackground = Ink,
                     onSurface = Ink,
                     onPrimary = Color.White,
+                    surfaceContainer = DialogSurface,
+                    surfaceContainerHigh = DialogSurface,
+                    surfaceContainerHighest = DialogSurface,
+                    surfaceVariant = DialogSurface,
                 )
             ) {
                 // Teks tanpa warna eksplisit ikut warna ink tema (putih di tema gelap).
@@ -1587,9 +1599,12 @@ private fun WhiteCard(content: @Composable () -> Unit) {
 @Composable
 private fun StatusChip(status: String) {
     val (bg, fg) = when {
-        status.equals("Approved", true) -> Color(0xFFE6F7EE) to Green
-        status.equals("Pending", true) -> Color(0xFFFFF3E0) to Amber
-        else -> Color(0xFFEEF1F6) to Muted
+        status.equals("Approved", true) -> Color(0xFFE6F7EE) to Color(0xFF067647)
+        status.equals("Pending", true) -> Color(0xFFFFF3E0) to Color(0xFFB54708)
+        status.contains("Rejected", true) || status.contains("Ditolak", true) ->
+            Color(0xFFFEE4E2) to Color(0xFFB42318)
+        status.contains("Ditinjau", true) -> Color(0xFFF4EBFF) to Color(0xFF6941C6)
+        else -> Color(0xFFEEF1F6) to Color(0xFF344054)
     }
     Box(
         Modifier
@@ -1753,15 +1768,21 @@ private fun HomeScreen(data: ClipData) {
     // cair yang masih di masa depan. Permintaan Rams 25 Des 2026.
     val weekStart = today.minusDays((today.dayOfWeek.value - 1).toLong())
     val weekEnd = weekStart.plusDays(6)
+    // Selisih proyeksi views YT yang belum masuk konten.com dihitung
+    // sebagai pendapatan hari ini/minggu ini (Rams 25 Des 2026: proyeksi
+    // +Rp2.633 tapi Hari ini masih Rp0).
+    val projectedDelta = remember(data) {
+        maxOf(0L, data.totalProjectedApproved - data.totalApproved)
+    }
     val todayIncome = remember(data) {
         approved.filter { (it.statusDate ?: it.reportDate) == today }
-            .sumOf { it.estPayout ?: 0 }
+            .sumOf { it.estPayout ?: 0 } + projectedDelta
     }
     val weekIncome = remember(data) {
         approved.filter {
             val d = it.statusDate ?: it.reportDate
             d != null && !d.isBefore(weekStart) && !d.isAfter(weekEnd)
-        }.sumOf { it.estPayout ?: 0 }
+        }.sumOf { it.estPayout ?: 0 } + projectedDelta
     }
     val byPlatform = remember(data) {
         approved.groupBy { it.platform.ifBlank { "lainnya" } }
@@ -1920,6 +1941,40 @@ private fun HomeScreen(data: ClipData) {
                     }
                 }
             }
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = CardWhite),
+                    border = GlassBorder,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("Menunggu banding", color = Muted, fontSize = 13.sp)
+                        Text(
+                            "${data.appeal.size} video",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                        )
+                    }
+                }
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = CardWhite),
+                    border = GlassBorder,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("Video ditolak", color = Muted, fontSize = 13.sp)
+                        Text(
+                            "${data.rejected.size} video",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            color = Color(0xFFF04438),
+                        )
+                    }
+                }
+            }
             // Kartu bisa dicairkan (konten.com clipper-earnings) — posisi
             // permintaan Rams 13 Des: di antara kartu Bulan ini/Menunggu
             // review dan Sumber penghasilan. Data kosong -> kartu sembunyi.
@@ -1987,6 +2042,17 @@ private fun HomeScreen(data: ClipData) {
                         row, index,
                         isFirst = index == 0,
                         isLast = index == minOf(19, data.appeal.lastIndex),
+                        ytViews = data.ytViewsOf(row),
+                    )
+                }
+            }
+            if (data.pending.isNotEmpty()) {
+                SectionTitle("Video pending (${data.pending.size})")
+                data.pending.take(20).forEachIndexed { index, row ->
+                    IncomeRowCard(
+                        row, index,
+                        isFirst = index == 0,
+                        isLast = index == minOf(19, data.pending.lastIndex),
                         ytViews = data.ytViewsOf(row),
                     )
                 }
