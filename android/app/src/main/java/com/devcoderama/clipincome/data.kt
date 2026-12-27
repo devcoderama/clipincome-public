@@ -527,6 +527,39 @@ object Api {
                 ?: "Gagal menghapus video (HTTP $code)"
         }
     }
+
+    /**
+     * Hapus beberapa video sekaligus dari aplikasi (mode tandai):
+     * satu panggilan {video_ids:[...]}, server tombstone semuanya
+     * dalam satu PATCH. Mengembalikan jumlah yang terhapus.
+     * Gagal -> throw dengan pesan server.
+     */
+    fun deleteReports(videoIds: List<String>): Int {
+        check(BuildConfig.API_URL.isNotBlank()) { "API_URL belum disuntikkan saat build" }
+        check(token.isNotBlank()) { "Token akses belum diisi di Pengaturan" }
+        check(videoIds.isNotEmpty()) { "Tidak ada video dipilih" }
+        val conn = URL(BuildConfig.API_URL.trimEnd('/') + "/api/delete-report")
+            .openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 20_000; conn.readTimeout = 30_000
+        conn.doOutput = true
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        conn.setRequestProperty("Content-Type", "application/json")
+        val payload = org.json.JSONObject()
+            .put("video_ids", org.json.JSONArray(videoIds))
+        conn.outputStream.use { it.write(payload.toString().toByteArray()) }
+        val code = conn.responseCode
+        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+            ?.bufferedReader()?.readText().orEmpty()
+        conn.disconnect()
+        if (code == 401) throw TokenInvalidException()
+        val root = runCatching { org.json.JSONObject(body) }.getOrNull()
+        check(code in 200..299 && root?.optBoolean("ok", false) == true) {
+            root?.optString("error")?.ifBlank { null }
+                ?: "Gagal menghapus video (HTTP $code)"
+        }
+        return root?.optInt("deleted", videoIds.size) ?: videoIds.size
+    }
 }
 
 /** "20840", "Rp20.840", "20.840" -> 20840. Kosong/bukan angka -> null. */

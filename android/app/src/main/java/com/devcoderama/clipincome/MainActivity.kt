@@ -15,7 +15,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.aspectRatio
@@ -60,6 +62,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -187,6 +191,42 @@ fun saveTargets(context: android.content.Context) {
 
 /** Refresh data sesudah video dihapus dari popup detail; di-set root ke load(). */
 private var onVideoDeletedRefresh: (() -> Unit)? = null
+
+// Mode tandai (pilih beberapa buat hapus massal, Rams 27 Des 2026):
+// tekan lama satu video -> mode aktif + video itu tercentang; tap
+// baris lain = centang/lepas. State global seperti palet tema
+// supaya semua daftar video (Beranda/Belum Submit/detail Channel)
+// berbagi mode yang sama tanpa refactor parameter ke mana-mana.
+private var selectionMode by mutableStateOf(false)
+private var selectedVideoKeys by mutableStateOf<Set<String>>(emptySet())
+/** Kunci video yang sedang tampil di layar aktif (buat Pilih semua). */
+private var selectionVisibleKeys by mutableStateOf<List<String>>(emptyList())
+
+/** Kunci hapus satu baris: videoId, cadangan URL (server parse ID). */
+private fun ReportRow.deleteKey(): String =
+    (videoId ?: videoUrl).trim()
+
+private fun exitSelectionMode() {
+    selectionMode = false
+    selectedVideoKeys = emptySet()
+}
+
+private fun toggleSelected(key: String) {
+    if (key.isBlank()) return
+    selectedVideoKeys =
+        if (key in selectedVideoKeys) selectedVideoKeys - key
+        else selectedVideoKeys + key
+}
+
+/** Tekan lama: masuk mode tandai (langsung centang) / keluar mode. */
+private fun longPressSelection(key: String) {
+    if (selectionMode) {
+        exitSelectionMode()
+    } else if (key.isNotBlank()) {
+        selectionMode = true
+        selectedVideoKeys = setOf(key)
+    }
+}
 
 private val Blue get() = currentPalette.primary
 private val Bg get() = if (useWallpaper && wallpaperBitmap != null) Color.Transparent else currentPalette.bg
@@ -1024,7 +1064,10 @@ fun ClipIncomeApp() {
             )
         },
         bottomBar = {
-            NavigationBar(containerColor = CardWhite) {
+            Column {
+                // Bilah mode tandai di atas navigasi, selalu kelihatan.
+                SelectionActionBar()
+                NavigationBar(containerColor = CardWhite) {
                 NavigationBarItem(
                     selected = tab == 0 && selectedChannel == null,
                     onClick = { tab = 0; selectedChannel = null },
@@ -1090,6 +1133,7 @@ fun ClipIncomeApp() {
                             unselectedTextColor = Muted,
                         ),
                 )
+                }
             }
         },
     ) { padding ->
@@ -1624,6 +1668,155 @@ private fun StatusChip(status: String) {
     }
 }
 
+/**
+ * Bilah aksi mode tandai, nempel di atas navigasi bawah supaya
+ * selalu kelihatan: "X dipilih" + Pilih semua + Batal + Hapus (X).
+ */
+@Composable
+private fun SelectionActionBar() {
+    if (!selectionMode) return
+    val context = LocalContext.current
+    var showConfirm by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
+    val count = selectedVideoKeys.size
+    BackHandler(enabled = !deleting && !showConfirm) { exitSelectionMode() }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(CardWhite)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "$count dipilih",
+                color = Ink,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+            )
+            Spacer(Modifier.weight(1f))
+            TextButton(
+                enabled = !deleting && selectionVisibleKeys.isNotEmpty(),
+                onClick = {
+                    selectedVideoKeys =
+                        selectedVideoKeys + selectionVisibleKeys
+                },
+            ) { Text("Pilih semua") }
+            TextButton(
+                enabled = !deleting,
+                onClick = { exitSelectionMode() },
+            ) { Text("Batal") }
+            Button(
+                enabled = count > 0 && !deleting,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFF04438),
+                    contentColor = Color.White,
+                ),
+                onClick = { showConfirm = true },
+            ) {
+                if (deleting) {
+                    CircularProgressIndicator(
+                        Modifier.size(16.dp),
+                        color = Color.White,
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Menghapus…")
+                } else {
+                    Icon(
+                        Icons.Filled.Delete,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("Hapus ($count)")
+                }
+            }
+        }
+    }
+    if (showConfirm) {
+        AlertDialog(
+            onDismissRequest = { if (!deleting) showConfirm = false },
+            title = { Text("Hapus $count video dari aplikasi?") },
+            text = {
+                Text(
+                    "$count video akan hilang dari daftar dan tidak " +
+                        "muncul lagi walau sinkron ulang. Ini tidak " +
+                        "menghapus apa pun di YouTube atau konten.com."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !deleting,
+                    onClick = {
+                        deleting = true
+                        val keys = selectedVideoKeys.toList()
+                        Thread {
+                            try {
+                                Api.token = context.getSharedPreferences(
+                                    "clipincome",
+                                    android.content.Context.MODE_PRIVATE,
+                                ).getString("api_token", "") ?: ""
+                                val deleted = Api.deleteReports(keys)
+                                android.os.Handler(
+                                    android.os.Looper.getMainLooper()
+                                ).post {
+                                    deleting = false
+                                    showConfirm = false
+                                    exitSelectionMode()
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "$deleted video dihapus dari aplikasi",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                    onVideoDeletedRefresh?.invoke()
+                                }
+                            } catch (e: Exception) {
+                                android.os.Handler(
+                                    android.os.Looper.getMainLooper()
+                                ).post {
+                                    // Gagal: mode tandai + centang tetap,
+                                    // biar bisa coba lagi.
+                                    deleting = false
+                                    showConfirm = false
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        e.message ?: "Gagal menghapus video",
+                                        android.widget.Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                            }
+                        }.start()
+                    },
+                ) {
+                    Text(
+                        if (deleting) "Menghapus…" else "Hapus",
+                        color = Color(0xFFF04438),
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !deleting,
+                    onClick = { showConfirm = false },
+                ) { Text("Batal") }
+            },
+        )
+    }
+}
+
+/** Centang di kiri baris video, hanya tampil saat mode tandai. */
+@Composable
+private fun SelectionCheckbox(row: ReportRow) {
+    if (!selectionMode) return
+    val key = row.deleteKey()
+    Checkbox(
+        checked = key.isNotBlank() && key in selectedVideoKeys,
+        onCheckedChange = { toggleSelected(key) },
+        colors = CheckboxDefaults.colors(checkedColor = Blue),
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun IncomeRow(row: ReportRow, colorIndex: Int, ytViews: Long? = null) {
     var showDetail by remember { mutableStateOf(false) }
@@ -1631,10 +1824,17 @@ private fun IncomeRow(row: ReportRow, colorIndex: Int, ytViews: Long? = null) {
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable { showDetail = true }
+            .combinedClickable(
+                onClick = {
+                    if (selectionMode) toggleSelected(row.deleteKey())
+                    else showDetail = true
+                },
+                onLongClick = { longPressSelection(row.deleteKey()) },
+            )
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        SelectionCheckbox(row)
         VideoThumbnail(row)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -1798,6 +1998,13 @@ private fun HomeScreen(data: ClipData) {
             .entries.sortedByDescending { it.value }
     }
     val topApproved = remember(data) { approved.take(20) }
+    // Video yang tampil di Beranda (semua section) buat Pilih semua.
+    LaunchedEffect(data) {
+        selectionVisibleKeys = (
+            data.appeal.take(20) + data.pending.take(20) +
+                data.rejected.take(20) + topApproved
+            ).map { it.deleteKey() }.filter { it.isNotBlank() }.distinct()
+    }
     val greeting = when (LocalTime.now().hour) {
         in 4..10 -> "Selamat pagi"
         in 11..14 -> "Selamat siang"
@@ -2136,6 +2343,7 @@ private fun DonutChart(values: List<Pair<String, Long>>) {
 
 @Composable
 private fun ChartsScreen(data: ClipData) {
+    LaunchedEffect(Unit) { selectionVisibleKeys = emptyList() }
     // Grafik uang: approved berbayar saja (est Rp0 tidak bikin
     // campaign/tanggal cair Rp0 palsu).
     val approved = data.approvedPaid
@@ -2909,10 +3117,15 @@ private fun VideoDetailDialog(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
     val context = LocalContext.current
     val rows = data.belumSubmit
+    LaunchedEffect(data) {
+        selectionVisibleKeys =
+            rows.map { it.deleteKey() }.filter { it.isNotBlank() }.distinct()
+    }
     var showTrackPage by remember { mutableStateOf(false) }
     var trackMsg by remember { mutableStateOf<String?>(null) }
     var detailRow by remember { mutableStateOf<ReportRow?>(null) }
@@ -2978,10 +3191,17 @@ private fun BelumSubmitScreen(data: ClipData, onRefresh: () -> Unit) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 12.dp)
-                    .clickable { detailRow = row },
+                    .combinedClickable(
+                        onClick = {
+                            if (selectionMode) toggleSelected(row.deleteKey())
+                            else detailRow = row
+                        },
+                        onLongClick = { longPressSelection(row.deleteKey()) },
+                    ),
             ) {
                 Column(Modifier.padding(18.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        SelectionCheckbox(row)
                         VideoThumbnail(row)
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
@@ -3114,6 +3334,7 @@ private fun TrackVideoPage(onBack: () -> Unit, onDone: (String) -> Unit) {
 
 @Composable
 private fun LainnyaScreen(onOpen: (String) -> Unit) {
+    LaunchedEffect(Unit) { selectionVisibleKeys = emptyList() }
     Column(
         Modifier
             .fillMaxSize()
@@ -3201,6 +3422,7 @@ private fun ChannelAvatar(data: ClipData, handle: String) {
 
 @Composable
 private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
+    LaunchedEffect(Unit) { selectionVisibleKeys = emptyList() }
     val totals = remember(data) {
         data.approved.groupBy { it.channel }
             .mapValues { (_, rows) -> rows.sumOf { it.estPayout ?: 0 } }
@@ -3300,12 +3522,17 @@ private fun ChannelsScreen(data: ClipData, onOpen: (String) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChannelDetailScreen(data: ClipData, channelName: String) {
     var detailRow by remember { mutableStateOf<ReportRow?>(null) }
     detailRow?.let { VideoDetailDialog(it, data.ytViewsOf(it)) { detailRow = null } }
     // visibleReports sudah upload terbaru di atas; filter mewarisi.
     val rows = remember(data, channelName) { data.reportsOfChannel(channelName) }
+    LaunchedEffect(rows) {
+        selectionVisibleKeys =
+            rows.map { it.deleteKey() }.filter { it.isNotBlank() }.distinct()
+    }
     val approved = remember(rows) { rows.filter { it.isApproved } }
     val pendingHere = remember(rows) { rows.count { it.isPending } }
     val channel = data.channels.firstOrNull { it.name == channelName }
@@ -3383,10 +3610,22 @@ private fun ChannelDetailScreen(data: ClipData, channelName: String) {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clickable { detailRow = row }
+                                    .combinedClickable(
+                                        onClick = {
+                                            if (selectionMode) {
+                                                toggleSelected(row.deleteKey())
+                                            } else {
+                                                detailRow = row
+                                            }
+                                        },
+                                        onLongClick = {
+                                            longPressSelection(row.deleteKey())
+                                        },
+                                    )
                                     .padding(vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                SelectionCheckbox(row)
                                 VideoThumbnail(row)
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {

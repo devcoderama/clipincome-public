@@ -323,25 +323,43 @@ module.exports = async (req, res) => {
       return send(res, 200, { ok: true, saved });
     }
     if (route === 'delete-report' && req.method === 'POST') {
-      // Hapus satu video dari aplikasi (mis. video sudah dihapus
-      // dari channel). BUKAN hard-delete: status jadi 'Dihapus'
+      // Hapus video dari aplikasi (mis. video sudah dihapus dari
+      // channel). BUKAN hard-delete: status jadi 'Dihapus'
       // (tombstone) supaya sinkron berikutnya tidak menghidupkan
       // lagi — ingest melewati baris Dihapus, /api/data menyaringnya.
+      // Satuan: {video_id} / {video_url} (v0.1.29/30). Massal
+      // (mode tandai v0.1.31): {video_ids:[...]} satu PATCH in.().
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
-      const raw = String(body.video_id || body.video_url || '');
-      const m = raw.match(/(?:shorts\/|watch\?v=|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
-      const videoId = m ? m[1] : raw.trim();
-      if (!/^[A-Za-z0-9_-]{6,}$/.test(videoId)) {
+      const parseId = raw => {
+        const s = String(raw || '');
+        const m = s.match(/(?:shorts\/|watch\?v=|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+        const id = m ? m[1] : s.trim();
+        return /^[A-Za-z0-9_-]{6,}$/.test(id) ? id : null;
+      };
+      const bulk = Array.isArray(body.video_ids);
+      const ids = bulk
+        ? [...new Set(body.video_ids.map(parseId).filter(Boolean))]
+        : [parseId(body.video_id || body.video_url)].filter(Boolean);
+      if (!ids.length) {
         return send(res, 400, { ok: false, error: 'video_id tidak valid' });
       }
+      if (ids.length > 500) {
+        return send(res, 400, { ok: false, error: 'Terlalu banyak video dipilih (maks 500)' });
+      }
       if (!dbReady()) return send(res, 200, { ok: false, database_belum_siap: true, error: DB_BELUM_SIAP });
+      const filter = ids.length === 1
+        ? `video_id=eq.${encodeURIComponent(ids[0])}`
+        : `video_id=in.(${ids.map(encodeURIComponent).join(',')})`;
       const r = await sb(
-        `/rest/v1/pub_reports?user_id=eq.${user}&video_id=eq.${encodeURIComponent(videoId)}`,
+        `/rest/v1/pub_reports?user_id=eq.${user}&${filter}`,
         { method: 'PATCH', body: JSON.stringify({ status: 'Dihapus' }) });
       if (r.status >= 400) {
         return send(res, 200, { ok: false, error: 'Gagal menghapus video dari aplikasi' });
       }
-      return send(res, 200, { ok: true });
+      // Prefer return=representation: json = baris yang benar-benar
+      // kena tombstone (milik user token ini saja).
+      const deleted = Array.isArray(r.json) ? r.json.length : ids.length;
+      return send(res, 200, { ok: true, deleted });
     }
     if (route === 'track' && req.method === 'POST') {
       // Pantau video belum submit via URL manual.
