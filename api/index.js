@@ -159,6 +159,8 @@ module.exports = async (req, res) => {
       // jadi channel yang sudah submit campaign tidak muncul.
       const cleanReports = (reports.json || [])
         .filter(r => !String(r.video_id || '').startsWith('syn_'))
+        // Tombstone hapus dari aplikasi: tidak dikirim lagi.
+        .filter(r => r.status !== 'Dihapus')
         .map(r => ({
         ...r,
         // Est dihitung ulang dari views + tarif tier: data lama
@@ -226,6 +228,11 @@ module.exports = async (req, res) => {
           (r.status === 'Approved' || r.status === 'Paid')));
       const rawRows = (body.reports || []).slice(0, 200)
         .filter(r => !String(r.video_id || '').startsWith('syn_'))
+        // Video yang sudah dihapus user dari aplikasi (tombstone
+        // status='Dihapus') tidak dihidupkan lagi oleh sinkron.
+        // Pantau ulang manual lewat /api/track tetap boleh.
+        .filter(r => !existing[r.video_id] ||
+          existing[r.video_id].status !== 'Dihapus')
         .map(r => {
           const prev = existing[r.video_id];
           const habis = r.budget_habis === true || r.budget_habis === 'true';
@@ -314,6 +321,27 @@ module.exports = async (req, res) => {
           { method: 'POST', body: JSON.stringify(body.channels.map(c => ({ ...c, user_id: user }))) });
       }
       return send(res, 200, { ok: true, saved });
+    }
+    if (route === 'delete-report' && req.method === 'POST') {
+      // Hapus satu video dari aplikasi (mis. video sudah dihapus
+      // dari channel). BUKAN hard-delete: status jadi 'Dihapus'
+      // (tombstone) supaya sinkron berikutnya tidak menghidupkan
+      // lagi — ingest melewati baris Dihapus, /api/data menyaringnya.
+      const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+      const raw = String(body.video_id || body.video_url || '');
+      const m = raw.match(/(?:shorts\/|watch\?v=|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+      const videoId = m ? m[1] : raw.trim();
+      if (!/^[A-Za-z0-9_-]{6,}$/.test(videoId)) {
+        return send(res, 400, { ok: false, error: 'video_id tidak valid' });
+      }
+      if (!dbReady()) return send(res, 200, { ok: false, database_belum_siap: true, error: DB_BELUM_SIAP });
+      const r = await sb(
+        `/rest/v1/pub_reports?user_id=eq.${user}&video_id=eq.${encodeURIComponent(videoId)}`,
+        { method: 'PATCH', body: JSON.stringify({ status: 'Dihapus' }) });
+      if (r.status >= 400) {
+        return send(res, 200, { ok: false, error: 'Gagal menghapus video dari aplikasi' });
+      }
+      return send(res, 200, { ok: true });
     }
     if (route === 'track' && req.method === 'POST') {
       // Pantau video belum submit via URL manual.

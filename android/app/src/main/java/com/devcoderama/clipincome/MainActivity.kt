@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -183,6 +184,9 @@ fun saveTargets(context: android.content.Context) {
     // bila tabel belum dibuat / offline).
     Thread { runCatching { Api.saveTargets(arr) } }.start()
 }
+
+/** Refresh data sesudah video dihapus dari popup detail; di-set root ke load(). */
+private var onVideoDeletedRefresh: (() -> Unit)? = null
 
 private val Blue get() = currentPalette.primary
 private val Bg get() = if (useWallpaper && wallpaperBitmap != null) Color.Transparent else currentPalette.bg
@@ -471,6 +475,9 @@ fun ClipIncomeApp() {
     }
 
     LaunchedEffect(Unit) { load() }
+    // Popup detail video (dari layar mana pun) refresh lewat sini
+    // sesudah video berhasil dihapus dari aplikasi.
+    onVideoDeletedRefresh = { load() }
     // Popup update + izin notifikasi hanya sesudah token valid.
     UpdateCheckPopup(enabled = tokenValid == true)
     if (tokenValid == true) NotificationSetup()
@@ -2587,6 +2594,8 @@ private fun VideoDetailDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
     val (detail, loading) = rememberVideoDetail(row.videoId)
     val description = detail?.description?.ifBlank { null }
         ?: row.description.ifBlank { null }
@@ -2810,9 +2819,97 @@ private fun VideoDetailDialog(
                         }
                     }
                 }
+                // Hapus video dari aplikasi: buat video yang sudah
+                // dihapus dari channel tapi masih nyangkut di daftar.
+                Spacer(Modifier.height(16.dp))
+                OutlinedButton(
+                    onClick = { showDeleteConfirm = true },
+                    enabled = !deleting,
+                    modifier = Modifier.fillMaxWidth(),
+                    border = BorderStroke(1.dp, Color(0xFFF04438)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = Color(0xFFF04438),
+                    ),
+                ) {
+                    Icon(
+                        Icons.Filled.Delete,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (deleting) "Menghapus…"
+                        else "Hapus video dari aplikasi"
+                    )
+                }
             }
         },
     )
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { if (!deleting) showDeleteConfirm = false },
+            title = { Text("Hapus video ini dari aplikasi?") },
+            text = {
+                Text(
+                    "Video akan hilang dari daftar dan tidak muncul lagi " +
+                        "walau sinkron ulang. Ini tidak menghapus apa pun " +
+                        "di YouTube atau konten.com."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !deleting,
+                    onClick = {
+                        deleting = true
+                        Thread {
+                            try {
+                                Api.token = context.getSharedPreferences(
+                                    "clipincome",
+                                    android.content.Context.MODE_PRIVATE,
+                                ).getString("api_token", "") ?: ""
+                                Api.deleteReport(row.videoId ?: row.videoUrl)
+                                android.os.Handler(
+                                    android.os.Looper.getMainLooper()
+                                ).post {
+                                    deleting = false
+                                    showDeleteConfirm = false
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Video dihapus dari aplikasi",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                    onDismiss()
+                                    onVideoDeletedRefresh?.invoke()
+                                }
+                            } catch (e: Exception) {
+                                android.os.Handler(
+                                    android.os.Looper.getMainLooper()
+                                ).post {
+                                    deleting = false
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        e.message ?: "Gagal menghapus video",
+                                        android.widget.Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                            }
+                        }.start()
+                    },
+                ) {
+                    Text(
+                        if (deleting) "Menghapus…" else "Hapus",
+                        color = Color(0xFFF04438),
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !deleting,
+                    onClick = { showDeleteConfirm = false },
+                ) { Text("Batal") }
+            },
+        )
+    }
 }
 
 @Composable
