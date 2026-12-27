@@ -2617,7 +2617,27 @@ private fun VideoDetailDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Tutup") }
+            // Hapus di baris tombol bawah, sebelah kiri Tutup, supaya
+            // selalu kelihatan tanpa scroll komentar (Rams 27 Des 2026).
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    onClick = { showDeleteConfirm = true },
+                    enabled = !deleting,
+                ) {
+                    Icon(
+                        Icons.Filled.Delete,
+                        contentDescription = null,
+                        tint = Color(0xFFF04438),
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        if (deleting) "Menghapus…" else "Hapus",
+                        color = Color(0xFFF04438),
+                    )
+                }
+                TextButton(onClick = onDismiss) { Text("Tutup") }
+            }
         },
         title = null,
         text = {
@@ -2818,29 +2838,6 @@ private fun VideoDetailDialog(
                             }
                         }
                     }
-                }
-                // Hapus video dari aplikasi: buat video yang sudah
-                // dihapus dari channel tapi masih nyangkut di daftar.
-                Spacer(Modifier.height(16.dp))
-                OutlinedButton(
-                    onClick = { showDeleteConfirm = true },
-                    enabled = !deleting,
-                    modifier = Modifier.fillMaxWidth(),
-                    border = BorderStroke(1.dp, Color(0xFFF04438)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = Color(0xFFF04438),
-                    ),
-                ) {
-                    Icon(
-                        Icons.Filled.Delete,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (deleting) "Menghapus…"
-                        else "Hapus video dari aplikasi"
-                    )
                 }
             }
         },
